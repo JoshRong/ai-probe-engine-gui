@@ -33,6 +33,7 @@ function textResult(value: unknown) {
 export function createWatchDialogue(
   getProject: ReturnType<typeof createProjectCommands>["getProject"],
   publishWatch: (watch: WatchRule) => Promise<string>,
+  confirmationHint: string,
 ) {
   type Proposal = WatchRule & { path: string };
   let pending: { project: string; proposal: Proposal; source: string } | undefined;
@@ -133,7 +134,7 @@ export function createWatchDialogue(
         if (!parameterWatch && !lineText?.trim()) throw new Error("测点行号缺少有效源码。");
         pending = { project: project.path, proposal, source: source.join("\n") };
         return textResult({ proposal, lineText,
-          message: "方案已准备。请用户核对后回复「确认发布」。同名服务的实例共享规则。" });
+          message: `方案已准备。${confirmationHint}同名服务的实例共享规则。` });
       },
     }),
   ];
@@ -144,21 +145,31 @@ export function createWatchDialogue(
       pending = undefined;
       return false;
     }
-    const selected = pending;
-    pending = undefined;
-    if (!selected) throw new Error("当前没有待发布的测点方案。");
     if (input.startsWith("取消")) {
+      if (!pending) throw new Error("当前没有待发布的测点方案。");
+      clearPending();
       console.log("已取消测点方案。");
       return true;
     }
+    console.log(await publishPending());
+    return true;
+  }
+
+  function clearPending() {
+    pending = undefined;
+  }
+
+  async function publishPending() {
+    const selected = pending;
+    clearPending();
+    if (!selected) throw new Error("当前没有待发布的测点方案。");
     const current = await getProject();
     const { path, ...watch } = selected.proposal;
     if (current.path !== selected.project || !current.probes.some(({ service }) => service === watch.service) ||
         (await readSource(current.path, path)).join("\n") !== selected.source) {
       throw new Error("项目、服务绑定或源码已变化，请重新生成方案。");
     }
-    console.log(`${watch.service} / ${watch.id}：${await publishWatch(watch)}`);
-    return true;
+    return `${watch.service} / ${watch.id}：${await publishWatch(watch)}`;
   }
 
   function showPending() {
@@ -170,5 +181,6 @@ export function createWatchDialogue(
     console.log(`待发布：${watch.service} / ${watch.id}，${watch.class}#${watch.method}，${target}。\n同名服务的实例共享规则。回复「确认发布」或「取消发布」。`);
   }
 
-  return { tools, handleConfirmation, showPending };
+  return { tools, handleConfirmation, showPending, clearPending, publishPending,
+    getPending: () => pending?.proposal };
 }

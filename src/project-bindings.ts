@@ -18,6 +18,14 @@ export function createProjectCommands(
   let projectPath: string | undefined;
   const storage = join(workspace, ".probe-projects");
 
+  async function selectProject(path: string) {
+    // 将桌面目录选择器与 TUI 输入统一规范化为同一个绑定键。
+    const directory = await realpath(resolve(workspace, path));
+    if (!(await stat(directory)).isDirectory()) throw new Error("项目路径必须是目录。");
+    projectPath = directory;
+    return getProject();
+  }
+
   async function getProject() {
     if (!projectPath) throw new Error("请先用 /project <目录路径> 选择项目。");
     const path = projectPath;
@@ -56,12 +64,8 @@ export function createProjectCommands(
         console.log(projectPath ? `当前项目：${projectPath}` : "请用 /project <目录路径> 选择项目。");
         return true;
       }
-      const path = argument.replace(/^"(.*)"$/, "$1");
-      // 使用真实目录作为绑定标识，使相对路径和指向同一目录的符号链接共享绑定。
-      const directory = await realpath(resolve(workspace, path));
-      if (!(await stat(directory)).isDirectory()) throw new Error("项目路径必须是目录。");
-      projectPath = directory;
-      console.log(`当前项目：${projectPath}`);
+      const selected = await selectProject(argument.replace(/^"(.*)"$/, "$1"));
+      console.log(`当前项目：${selected.path}`);
       return true;
     }
     if (!projectPath) throw new Error("请先用 /project <目录路径> 选择项目。");
@@ -117,5 +121,5 @@ export function createProjectCommands(
     return true;
   }
 
-  return { handleCommand, getProject };
+  return { handleCommand, getProject, selectProject };
 }

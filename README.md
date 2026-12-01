@@ -66,4 +66,16 @@ LLM 会读取当前项目相关的 Java 代码片段，提出类、方法、行�
 - `npm run typecheck` 检查类型。
 - `npm run build` 生成 `dist/`，然后可在项目根目录用 `node --env-file-if-exists=.env dist/cli.js` 启动。
 
+## Electron + Vue 桌面版
+
+桌面版读取同一个 `.env`，复用终端版的项目绑定数据和测点 MCP。启动 Java 探针引擎后，在本项目根目录运行：
+
+```powershell
+npm install
+npm run desktop:build
+npm run desktop
+```
+
+在左侧选择源码目录并绑定探针，在中间描述要观察的业务行为。核对右侧测点详情后，点击对应回复下方的「确认发布」或「取消发布」。发布前需配置 `PROBE_ENGINE_MCP_TOKEN`。右侧还可以加载引擎的链路，展开查看其中的测点快照。
+
 当前适配器假设引擎提供 HTTP GET 健康端点，并以 2xx 表示健康。若引擎采用其他协议，或通过响应正文表达健康结果，需要按实际接口调整 `src/probe-engine.ts`。
