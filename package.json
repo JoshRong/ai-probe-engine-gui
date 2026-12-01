@@ -1,0 +1,25 @@
+{
+  "name": "ai-probe-engine-tui",
+  "version": "1.0.0",
+  "description": "基于 Pi Agent 的探针引擎终端客户端",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "scripts": {
+    "start": "node --env-file-if-exists=.env src/cli.ts",
+    "build": "tsc",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@earendil-works/pi-coding-agent": "1.7.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.19.0",
+    "typescript": "~5.9.3"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC"
+}
