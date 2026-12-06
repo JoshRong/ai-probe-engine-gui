@@ -1,5 +1,6 @@
 import { app, BrowserWindow, dialog, ipcMain } from "electron";
 import { existsSync } from "node:fs";
+import { randomUUID } from "node:crypto";
 import { loadEnvFile } from "node:process";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
@@ -12,10 +13,19 @@ let assistant;
 let activeRuntime;
 let busy = false;
 let selectedPath;
+let selectedConversation;
+const watchReceiptType = "probe-watch-receipt";
+const codeEditType = "probe-code-edits";
 
 function visibleMessages(session) {
   // 从完整分支提取聊天文本，已压缩的早期消息也能显示在界面上。
   return session.sessionManager.getBranch().flatMap((entry) => {
+    if (entry.type === "custom_message" && entry.customType === watchReceiptType && typeof entry.content === "string") {
+      return [{ role: "notice", body: entry.content }];
+    }
+    if (entry.type === "custom_message" && entry.customType === codeEditType && Array.isArray(entry.details)) {
+      return [{ role: "assistant", body: "", edits: entry.details }];
+    }
     if (entry.type !== "message") return [];
     const { role, content } = entry.message;
     if (role !== "user" && role !== "assistant") return [];
@@ -23,6 +33,24 @@ function visibleMessages(session) {
       : content.filter((item) => item.type === "text").map((item) => item.text).join("\n");
     return body ? [{ role, body }] : [];
   });
+}
+
+async function recordWatchReceipt(session, content) {
+  // 将实际操作结果交给模型并写入同一会话，避免把已处理的方案继续当作待确认。
+  await session.sendCustomMessage({ customType: watchReceiptType, content, display: true }, { triggerTurn: false });
+}
+
+async function runConfirmedWatch(session, service, operation, execute) {
+  let message;
+  try {
+    message = await execute();
+  } catch (error) {
+    await recordWatchReceipt(session, `用户已确认「${service} / ${operation}」，但未取得成功回执。请勿将它描述为仍待确认或已成功。`);
+    throw error;
+  }
+  const receipt = `用户已确认「${service} / ${operation}」。引擎成功回执：${message}`;
+  await recordWatchReceipt(session, receipt);
+  return receipt;
 }
 
 async function startAssistant() {
@@ -37,13 +65,14 @@ async function startAssistant() {
   return runtime;
 }
 
-function engineRequest(runtime, path) {
+function engineRequest(runtime, path, notFoundMessage) {
   // 固定使用配置中的引擎来源，界面只能传入编码后的 Trace ID。
   return fetch(new URL(path, runtime.statusUrl), {
     signal: AbortSignal.timeout(10_000),
     redirect: "error",
     headers: runtime.token ? { Authorization: `Bearer ${runtime.token}` } : undefined,
   }).then(async (response) => {
+    if (response.status === 404 && notFoundMessage) throw new Error(notFoundMessage);
     if (!response.ok) throw new Error(`引擎返回 HTTP ${response.status}。`);
     return response.json();
   });
@@ -73,14 +102,72 @@ ipcMain.handle("probe:request", async (event, action, payload) => {
         }
         const selection = await project.selectProject(path);
         if (selectedPath !== selection.path) {
+          const conversations = await runtime.listConversations(selection.path);
+          const file = conversations[0]?.file ?? "conversation.jsonl";
           dialogue.clearPending();
-          await runtime.switchConversation(selection.path);
+          await runtime.switchConversation(selection.path, file);
           selectedPath = selection.path;
+          selectedConversation = file;
         }
-        return { ...selection, messages: visibleMessages(runtime.session) };
+        return { ...selection, messages: visibleMessages(runtime.session), active: selectedConversation,
+          conversations: await runtime.listConversations(selection.path) };
+      }
+      case "conversation:new":
+      case "conversation:select": {
+        const selection = await project.getProject();
+        const file = action === "conversation:new" ? `conversation-${randomUUID()}.jsonl` : payload;
+        if (action === "conversation:select" &&
+            !(await runtime.listConversations(selection.path)).some((entry) => entry.file === file)) {
+          throw new Error("会话不属于当前项目。");
+        }
+        dialogue.clearPending();
+        await runtime.switchConversation(selection.path, file);
+        selectedConversation = file;
+        return { ...selection, messages: visibleMessages(runtime.session), active: file,
+          conversations: await runtime.listConversations(selection.path) };
       }
       case "probes":
         return await runtime.queryProbes();
+      case "watches": {
+        const { probes } = await project.getProject();
+        const services = [...new Set(probes.map(({ service }) => service))];
+        const groups = await Promise.all(services.map(async (service) => {
+          const query = new URLSearchParams({ service });
+          const { candidates, active } = await engineRequest(runtime, `/api/probes/watches?${query}`,
+            "引擎未找到测点列表接口（HTTP 404）。请确认桌面版连接的是已更新并重启的 Java 引擎。");
+          if (!Array.isArray(candidates)) throw new Error("引擎返回的测点列表格式无效。");
+          const enabled = new Set(Array.isArray(active) ? active : typeof active === "string" ? [active] : []);
+          return candidates.map((watch) => ({ ...watch, service, enabled: enabled.has(watch.id) }));
+        }));
+        return groups.flat();
+      }
+      case "watch:results": {
+        const { service, id } = payload ?? {};
+        if (typeof service !== "string" || typeof id !== "string" || !id.trim()) {
+          throw new Error("测点标识无效。");
+        }
+        const { probes } = await project.getProject();
+        const instances = new Set(probes.filter((probe) => probe.service === service).map((probe) => probe.instance));
+        if (!instances.size) throw new Error("该服务未绑定到当前项目。");
+        const query = new URLSearchParams({ service, id });
+        const results = await engineRequest(runtime, `/api/probes/watch-results?${query}`,
+          "测点已不存在，或当前引擎未提供采集结果接口（HTTP 404）。请刷新测点列表。");
+        if (!Array.isArray(results)) throw new Error("引擎返回的采集结果格式无效。");
+        // 引擎按服务查询，右栏只展示当前项目绑定实例的快照。
+        return results.filter((row) => row && instances.has(row.serviceInstance)).slice(0, 20)
+          .map(({ timestamp, value }) => ({ timestamp, value }));
+      }
+      case "watch:delete": {
+        const { service, id } = payload ?? {};
+        if (typeof service !== "string" || typeof id !== "string" || !id.trim()) {
+          throw new Error("测点标识无效。");
+        }
+        const { probes } = await project.getProject();
+        if (!probes.some((probe) => probe.service === service)) throw new Error("该服务未绑定到当前项目。");
+        // 和对话发起的删除共用 MCP 调用及会话回执。
+        return await runConfirmedWatch(runtime.session, service, `删除测点 ${id}`,
+          () => runtime.publishWatch({ service, id }));
+      }
       case "bind":
       case "unbind": {
         const { service, instance } = payload ?? {};
@@ -96,6 +183,7 @@ ipcMain.handle("probe:request", async (event, action, payload) => {
         }
         const activeSession = runtime.session;
         dialogue.clearPending();
+        let failure;
         const unsubscribe = activeSession.subscribe((update) => {
           if (event.sender.isDestroyed()) return;
           if (update.type === "message_update" && update.assistantMessageEvent.type === "text_delta") {
@@ -109,19 +197,40 @@ ipcMain.handle("probe:request", async (event, action, payload) => {
             dialogue.clearPending();
             throw new Error(final.errorMessage || "模型请求失败。");
           }
-          return dialogue.getPending();
         } catch (error) {
           dialogue.clearPending();
-          throw error;
+          failure = error instanceof Error ? error.message : String(error);
         } finally {
           unsubscribe();
         }
+        const edits = dialogue.takeAppliedEdits();
+        if (edits.length) {
+          try {
+            await activeSession.sendCustomMessage({ customType: codeEditType,
+              content: `本次已写入代码：${edits.map(({ path }) => path).join("、")}。`,
+              details: edits, display: true }, { triggerTurn: false });
+          } catch {
+            failure ??= "代码已写入，但未能保存改动摘要到会话。";
+          }
+        }
+        return { proposals: dialogue.listPending(), edits, error: failure };
       }
-      case "publish":
-        return await dialogue.publishPending();
-      case "cancel":
-        dialogue.clearPending();
-        return undefined;
+      case "publish": {
+        const proposal = typeof payload === "string" ? dialogue.getPending(payload) : undefined;
+        if (!proposal) throw new Error("当前没有待确认的方案。");
+        const operation = proposal.operation === "clear" ? "清空全部测点"
+          : proposal.operation === "delete" ? `删除测点 ${proposal.id}` : `发布测点 ${proposal.id}`;
+        return await runConfirmedWatch(runtime.session, proposal.service, operation, () => dialogue.publishPending(payload));
+      }
+      case "cancel": {
+        const proposal = typeof payload === "string" ? dialogue.getPending(payload) : undefined;
+        if (proposal) dialogue.cancelPending(payload);
+        const receipt = proposal
+          ? `用户已取消 ${proposal.service} 的待确认测点操作。`
+          : "当前没有待确认的方案。";
+        if (proposal) await recordWatchReceipt(runtime.session, receipt);
+        return receipt;
+      }
       case "traces": {
         const ids = await engineRequest(runtime, "/api/traces");
         if (!Array.isArray(ids)) throw new Error("引擎返回了无效的链路列表。");

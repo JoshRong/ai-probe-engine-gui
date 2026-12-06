@@ -1,14 +1,20 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, onUnmounted, reactive, ref } from "vue";
+import { computed, nextTick, onMounted, onUnmounted, ref } from "vue";
 
 interface Binding { service: string; instance: string }
 interface Probe extends Binding { status: "online" | "offline"; lastSeenAt: string }
 interface Project { path: string; probes: Binding[] }
-interface Proposal {
+interface PublishProposal {
   service: string; id: string; class: string; method: string; path: string;
   line?: number; variable?: string; argument?: number; field?: string;
 }
-type Message = { role: "user" | "assistant" | "notice"; body: string };
+type Proposal = { key: string } & (PublishProposal | { service: string; id?: string; operation: "delete" | "clear" });
+type CodeEdit = { path: string; lines: string[]; added: number; removed: number };
+type Message = { role: "user" | "assistant" | "notice"; body: string; edits?: CodeEdit[] };
+interface Conversation { file: string; title: string }
+type WatchItem = Omit<PublishProposal, "path"> & { enabled: boolean };
+interface WatchResult { timestamp: number; value: string }
+type ProjectView = Project & { messages: Message[]; conversations: Conversation[]; active: string };
 const api = (window as Window & { probeDesktop: {
   request<T>(action: string, payload?: unknown): Promise<T>;
   onChatUpdate(callback: (delta: string) => void): () => void;
@@ -17,11 +23,18 @@ const api = (window as Window & { probeDesktop: {
 const project = ref<Project>();
 const projects = ref<string[]>([]);
 const probes = ref<Probe[]>([]);
+const watches = ref<WatchItem[]>([]);
+const selectedWatch = ref<WatchItem>();
+const watchResults = ref<WatchResult[]>([]);
+const watchError = ref("");
 const bindingDialog = ref<HTMLDialogElement>();
+const deleteDialog = ref<HTMLDialogElement>();
+const watchToDelete = ref<WatchItem>();
 const serviceQuery = ref("");
 const messages = ref<Message[]>([]);
-const projectThreads = reactive(new Map<string, Message[]>());
-const proposal = ref<Proposal>();
+const conversations = ref<Conversation[]>([]);
+const activeConversation = ref<string>();
+const proposals = ref<Proposal[]>([]);
 const proposalMessageIndex = ref<number>();
 const prompt = ref("");
 const error = ref("");
@@ -53,12 +66,13 @@ function folderName(path: string) {
   return path.split(/[/\\]/).filter(Boolean).at(-1) || path;
 }
 
-function threadTitle(path: string) {
-  return projectThreads.get(path)?.find((message) => message.role === "user")?.body;
-}
-
 function isBound(probe: Binding) {
   return project.value?.probes.some((binding) => sameProbe(binding, probe)) ?? false;
+}
+
+function errorMessage(failure: unknown) {
+  const message = failure instanceof Error ? failure.message : String(failure);
+  return message.replace(/^(?:Error: )?Error invoking remote method '[^']+': (?:Error: )?/, "");
 }
 
 async function run(label: string, action: () => Promise<void>) {
@@ -68,8 +82,7 @@ async function run(label: string, action: () => Promise<void>) {
   try {
     await action();
   } catch (failure) {
-    error.value = (failure instanceof Error ? failure.message : String(failure))
-      .replace(/^Error invoking remote method '[^']+': (?:Error: )?/, "");
+    error.value = errorMessage(failure);
   } finally {
     busy.value = "";
   }
@@ -77,22 +90,92 @@ async function run(label: string, action: () => Promise<void>) {
 
 function chooseProject(path?: string) {
   return run(path ? "正在切换项目" : "正在选择项目目录", async () => {
-    const result = await api.request<(Project & { messages: Message[] }) | undefined>(
+    const result = await api.request<ProjectView | undefined>(
       path ? "project:select" : "project:add", path,
     );
     if (!result) return;
-    const { messages: history, ...selected } = result;
-    if (!projects.value.includes(selected.path)) {
-      projects.value = [...projects.value, selected.path].sort((a, b) => a.localeCompare(b));
+    if (!projects.value.includes(result.path)) {
+      projects.value = [...projects.value, result.path].sort((a, b) => a.localeCompare(b));
     }
-    if (project.value?.path === selected.path) return;
-    project.value = selected;
-    if (!projectThreads.has(selected.path)) projectThreads.set(selected.path, history);
-    messages.value = projectThreads.get(selected.path)!;
-    proposal.value = undefined;
-    serviceQuery.value = "";
-    prompt.value = "";
+    applyProjectView(result);
+    await reloadWatches();
+  });
+}
+
+async function reloadWatches() {
+  selectedWatch.value = undefined;
+  watchResults.value = [];
+  watches.value = [];
+  watchError.value = "";
+  if (!project.value?.probes.length) return;
+  try {
+    watches.value = await api.request<WatchItem[]>("watches");
+  } catch (failure) {
+    watchError.value = errorMessage(failure);
+  }
+}
+
+function readWatchResults(watch: WatchItem) {
+  return run("正在查询测点结果", async () => {
+    selectedWatch.value = watch;
+    watchResults.value = [];
+    watchError.value = "";
+    try {
+      watchResults.value = await api.request<WatchResult[]>("watch:results", { service: watch.service, id: watch.id });
+    } catch (failure) {
+      watchError.value = errorMessage(failure);
+    }
+  });
+}
+
+function askDeleteWatch(watch: WatchItem) {
+  error.value = "";
+  watchToDelete.value = watch;
+  deleteDialog.value?.showModal();
+}
+
+function deleteWatch() {
+  const watch = watchToDelete.value;
+  if (!watch) return;
+  return run("正在删除测点", async () => {
+    const receipt = await api.request<string>("watch:delete", { service: watch.service, id: watch.id });
+    deleteDialog.value?.close();
+    messages.value.push({ role: "notice", body: receipt });
     scrollThread();
+    await reloadWatches();
+  });
+}
+
+function applyProjectView(view: ProjectView) {
+  const changed = project.value?.path !== view.path || activeConversation.value !== view.active;
+  project.value = { path: view.path, probes: view.probes };
+  conversations.value = view.conversations;
+  activeConversation.value = view.active;
+  if (!changed) return;
+  messages.value = view.messages;
+  proposals.value = [];
+  serviceQuery.value = "";
+  prompt.value = "";
+  scrollThread();
+}
+
+function chooseConversation(file: string) {
+  if (file === activeConversation.value) return;
+  return run("正在切换会话", async () => {
+    applyProjectView(await api.request<ProjectView>("conversation:select", file));
+  });
+}
+
+function newConversation(path: string) {
+  return run("正在新建会话", async () => {
+    const switching = path !== project.value?.path;
+    if (switching) applyProjectView(await api.request<ProjectView>("project:select", path));
+    try {
+      // 先切到加号所在的项目，确保会话写入该项目。
+      applyProjectView(await api.request<ProjectView>("conversation:new"));
+    } finally {
+      if (switching) await reloadWatches();
+    }
   });
 }
 
@@ -114,8 +197,9 @@ function toggleBinding(probe: Binding) {
     project.value = await api.request<Project>(bound ? "unbind" : "bind", {
       service: probe.service, instance: probe.instance,
     });
-    proposal.value = undefined;
+    proposals.value = [];
     if (!bound) bindingDialog.value?.close();
+    await reloadWatches();
   });
 }
 
@@ -123,38 +207,54 @@ function scrollThread() {
   void nextTick(() => thread.value?.scrollTo({ top: thread.value.scrollHeight }));
 }
 
+function handleComposerKeydown(event: KeyboardEvent) {
+  // 输入法确认候选词时，让浏览器先完成文字组合。
+  if (event.key !== "Enter" || event.shiftKey || event.isComposing || event.keyCode === 229) return;
+  event.preventDefault();
+  void send();
+}
+
 function send() {
   const input = prompt.value.trim();
   if (!input || !ready.value) return;
   return run("正在分析", async () => {
     prompt.value = "";
-    proposal.value = undefined;
+    proposals.value = [];
+    const firstPrompt = !messages.value.some((message) => message.role === "user");
     messages.value.push({ role: "user", body: input }, { role: "assistant", body: "" });
     const index = messages.value.length - 1;
     activeAssistantMessage.value = index;
     scrollThread();
     try {
-      proposal.value = await api.request<Proposal | undefined>("chat", input);
-      if (proposal.value) proposalMessageIndex.value = index;
+      const result = await api.request<{ proposals: Proposal[]; edits: CodeEdit[]; error?: string }>("chat", input);
+      proposals.value = result.proposals;
+      if (result.edits.length) messages.value[index].edits = result.edits;
+      if (result.error) error.value = result.error;
+      if (firstPrompt) {
+        const entry = conversations.value.find((item) => item.file === activeConversation.value);
+        if (entry) entry.title = input;
+      }
+      if (proposals.value.length) proposalMessageIndex.value = index;
     } finally {
       activeAssistantMessage.value = undefined;
       if (!messages.value[index].body) {
-        if (proposal.value) messages.value[index].body = "测点方案已准备。";
-        else messages.value.splice(index, 1);
+        if (proposals.value.length) messages.value[index].body = "方案已准备。";
+        else if (!messages.value[index].edits?.length) messages.value.splice(index, 1);
       }
       scrollThread();
     }
   });
 }
 
-function decide(publish: boolean) {
-  return run(publish ? "正在发布测点" : "正在取消方案", async () => {
+function decide(proposal: Proposal, publish: boolean) {
+  return run(publish ? "正在更新测点" : "正在取消方案", async () => {
     try {
-      const notice = await api.request<string | undefined>(publish ? "publish" : "cancel");
+      const notice = await api.request<string | undefined>(publish ? "publish" : "cancel", proposal.key);
       messages.value.push({ role: "notice", body: notice || "已取消测点方案。" });
       scrollThread();
+      if (publish) await reloadWatches();
     } finally {
-      proposal.value = undefined;
+      proposals.value = proposals.value.filter((item) => item.key !== proposal.key);
     }
   });
 }
@@ -193,13 +293,20 @@ onUnmounted(() => unsubscribe?.());
         <p v-if="!projects.length" class="empty-small">添加 Java 源码目录以定位测点。</p>
         <ul v-else class="project-list">
           <li v-for="path in projects" :key="path" :class="{ current: project?.path === path }">
-            <button class="project-row" :title="path" :aria-current="project?.path === path ? 'true' : undefined"
-              :disabled="!!busy" @click="chooseProject(path)">
-              <span class="folder" aria-hidden="true"></span>
-              <span class="folder-name">{{ folderName(path) }}</span>
-            </button>
-            <button v-if="threadTitle(path)" class="project-thread" :title="threadTitle(path)"
-              :disabled="!!busy" @click="chooseProject(path)">{{ threadTitle(path) }}</button>
+            <div class="project-heading">
+              <button class="project-row" :title="path" :aria-current="project?.path === path ? 'true' : undefined"
+                :disabled="!!busy" @click="chooseProject(path)">
+                <span class="folder" aria-hidden="true"></span>
+                <span class="folder-name">{{ folderName(path) }}</span>
+              </button>
+              <button class="plain new-thread" title="新建会话" :aria-label="'在 ' + folderName(path) + ' 新建会话'"
+                :disabled="!!busy" @click="newConversation(path)">＋</button>
+            </div>
+            <template v-if="project?.path === path">
+              <button v-for="item in conversations" :key="item.file" class="project-thread" :title="item.title"
+                :aria-current="item.file === activeConversation ? 'true' : undefined"
+                :disabled="!!busy" @click="chooseConversation(item.file)">{{ item.title }}</button>
+            </template>
           </li>
         </ul>
       </section>
@@ -214,9 +321,24 @@ onUnmounted(() => unsubscribe?.());
         </div>
         <article v-for="(message, index) in messages" :key="index" :class="['message', message.role]">
           <span v-if="message.role !== 'notice'" class="speaker">{{ message.role === 'user' ? '你' : '探针助手' }}</span>
-          <div>{{ message.body || '思考中…' }}</div>
-          <div v-if="proposal && index === proposalMessageIndex" class="message-actions" aria-label="测点发布确认">
-            <dl>
+          <div v-if="message.body || index === activeAssistantMessage">{{ message.body || '思考中…' }}</div>
+          <div v-if="message.edits?.length" class="edit-summary">
+            <strong>已编辑 {{ message.edits.length }} 个文件</strong>
+            <details v-for="edit in message.edits" :key="edit.path">
+              <summary>
+                <span>{{ edit.path }}</span>
+                <span class="edit-count"><span class="edit-added">+{{ edit.added }}</span> <span class="edit-removed">−{{ edit.removed }}</span></span>
+              </summary>
+              <pre class="edit-diff"><code v-for="(line, row) in edit.lines" :key="row" :class="line.startsWith('+') ? 'edit-after' : line.startsWith('-') ? 'edit-before' : ''">{{ line }}</code></pre>
+            </details>
+          </div>
+          <template v-if="index === proposalMessageIndex">
+          <div v-for="proposal in proposals" :key="proposal.key" class="message-actions" aria-label="方案确认">
+            <dl v-if="'operation' in proposal">
+              <dt>服务</dt><dd>{{ proposal.service }}</dd>
+              <dt>操作</dt><dd>{{ proposal.operation === 'clear' ? '清空该服务的全部测点' : '删除测点 ' + proposal.id }}</dd>
+            </dl>
+            <dl v-else>
               <dt>服务 / 测点</dt><dd>{{ proposal.service }} / {{ proposal.id }}</dd>
               <dt>类与方法</dt><dd>{{ proposal.class }}#{{ proposal.method }}</dd>
               <dt>源码</dt><dd>{{ proposal.path }}{{ proposal.line ? ':' + proposal.line : '' }}</dd>
@@ -224,19 +346,23 @@ onUnmounted(() => unsubscribe?.());
             </dl>
             <p class="muted">同名服务的实例共享此规则。</p>
             <div class="actions">
-              <button class="primary" :disabled="!!busy" @click="decide(true)">确认发布</button>
-              <button class="outline" :disabled="!!busy" @click="decide(false)">取消发布</button>
+              <button class="primary" :disabled="!!busy" @click="decide(proposal, true)">
+                {{ 'operation' in proposal ? (proposal.operation === 'clear' ? '确认清空' : '确认删除') : '确认发布' }}
+              </button>
+              <button class="outline" :disabled="!!busy" @click="decide(proposal, false)">{{ 'operation' in proposal ? '取消' : '取消发布' }}</button>
             </div>
           </div>
+          </template>
         </article>
       </div>
       <form class="composer" @submit.prevent="send">
-        <textarea v-model="prompt" aria-label="对话消息" placeholder="描述你想观察的业务行为…" maxlength="16000" rows="2"></textarea>
+        <textarea v-model="prompt" aria-label="对话消息" placeholder="描述你想观察的业务行为…" maxlength="16000" rows="2"
+          @keydown="handleComposerKeydown"></textarea>
         <button class="primary" :disabled="!ready || !!busy || !prompt.trim()" type="submit">发送</button>
       </form>
     </section>
 
-    <aside class="inspector" aria-label="项目探针">
+    <aside class="inspector" aria-label="项目探针与测点">
       <section class="probe-section">
         <div class="section-header">
           <h2>项目探针</h2>
@@ -262,7 +388,7 @@ onUnmounted(() => unsubscribe?.());
             </li>
           </ul>
         </template>
-        <dialog ref="bindingDialog" class="binding-search" aria-labelledby="binding-title"
+        <dialog ref="bindingDialog" class="app-dialog binding-search" aria-labelledby="binding-title"
           @cancel="busy && $event.preventDefault()">
           <div class="section-header">
             <h2 id="binding-title">绑定探针</h2>
@@ -287,6 +413,51 @@ onUnmounted(() => unsubscribe?.());
           </ul>
         </dialog>
       </section>
+      <section v-if="project?.probes.length" class="watch-section">
+        <div class="section-header">
+          <h2>测点与结果</h2>
+          <button class="plain" :disabled="!!busy" @click="run('正在刷新测点', reloadWatches)">刷新列表</button>
+        </div>
+        <p v-if="watchError" class="empty-small" role="alert">{{ watchError }}</p>
+        <p v-else-if="!watches.length" class="empty-small">当前项目绑定的服务暂无测点。</p>
+        <ul v-if="watches.length" class="probes">
+          <li v-for="watch in watches" :key="JSON.stringify([watch.service, watch.id])">
+            <button class="project-row watch-row" :disabled="!!busy"
+              :aria-pressed="selectedWatch?.service === watch.service && selectedWatch?.id === watch.id"
+              @click="readWatchResults(watch)">
+              <strong>{{ watch.id }}</strong><span class="probe-status">{{ watch.enabled ? '已启用' : '未启用' }}</span>
+            </button>
+            <small :title="watch.service + ' · ' + watch.class + '#' + watch.method">
+              {{ watch.service }} · {{ watch.method }}{{ watch.line ? ':' + watch.line : '' }}
+            </small>
+            <button class="plain bind" :aria-label="'删除测点 ' + watch.id" :disabled="!!busy" @click="askDeleteWatch(watch)">删除</button>
+          </li>
+        </ul>
+        <template v-if="selectedWatch && !watchError">
+          <div class="section-header watch-results-title">
+            <h3>采集结果</h3>
+            <button class="plain" :disabled="!!busy" @click="readWatchResults(selectedWatch)">刷新结果</button>
+          </div>
+          <p v-if="!watchResults.length && !busy" class="empty-small">此测点在已绑定实例上暂无采集结果。</p>
+          <details v-for="(result, index) in watchResults" :key="index" class="watch-result">
+            <summary>{{ new Date(result.timestamp).toLocaleString() }}</summary>
+            <pre>{{ result.value }}</pre>
+          </details>
+        </template>
+      </section>
     </aside>
   </main>
+  <dialog ref="deleteDialog" class="app-dialog delete-dialog" aria-labelledby="delete-title"
+    aria-describedby="delete-description" @cancel="busy && $event.preventDefault()" @close="watchToDelete = undefined">
+    <h2 id="delete-title">删除测点</h2>
+    <p v-if="watchToDelete" id="delete-description">
+      删除 <strong>{{ watchToDelete.service }}</strong> 的测点「<strong>{{ watchToDelete.id }}</strong>」？
+      同名服务的实例共享此规则。
+    </p>
+    <p v-if="error" class="empty-small" role="alert">{{ error }}</p>
+    <div class="actions">
+      <button class="outline" :disabled="!!busy" autofocus @click="deleteDialog?.close()">取消</button>
+      <button class="primary" :disabled="!!busy" @click="deleteWatch">{{ busy ? '正在删除…' : '确认删除' }}</button>
+    </div>
+  </dialog>
 </template>

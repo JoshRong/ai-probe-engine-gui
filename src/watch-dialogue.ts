@@ -1,29 +1,48 @@
-import { open, readdir, realpath } from "node:fs/promises";
-import { isAbsolute, relative, resolve, sep } from "node:path";
+import { randomUUID } from "node:crypto";
+import { open, readdir, realpath, rename, rm, writeFile } from "node:fs/promises";
+import { dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { defineTool } from "@earendil-works/pi-coding-agent";
+import { structuredPatch } from "diff";
 import type { createProjectCommands } from "./project-bindings.ts";
-import type { WatchRule } from "./watch-mcp.ts";
+import type { WatchRule, WatchRemoval } from "./watch-mcp.ts";
 
-const ignored = new Set(["target", "build", "out", "node_modules", "vendor"]);
+const ignored = new Set(["target", "build", "out", "dist", "desktop-dist", "node_modules", "vendor"]);
+// 只开放常见文本源码类型，隐藏目录与生成目录仍排除在外。
+const sourceExtensions = new Set([
+  ".java", ".kt", ".kts", ".scala", ".groovy", ".gradle",
+  ".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts", ".vue", ".svelte",
+  ".py", ".rs", ".go", ".c", ".cc", ".cpp", ".h", ".hpp", ".cs", ".fs", ".swift", ".m", ".mm",
+  ".rb", ".php", ".lua", ".sql", ".sh", ".ps1", ".html", ".css", ".scss", ".less",
+]);
 const maxSourceBytes = 256 * 1024;
 
-async function readSource(project: string, path: string): Promise<string[]> {
+function isSourceFile(path: string) {
+  return sourceExtensions.has(extname(path).toLowerCase());
+}
+
+async function readSourceFile(project: string, path: string) {
   const file = await realpath(resolve(project, path));
   const inside = relative(project, file);
   if (isAbsolute(inside) || inside === ".." || inside.startsWith(`..${sep}`) ||
-      !inside.endsWith(".java") || inside.split(sep).some((part) => part.startsWith(".") || ignored.has(part))) {
-    throw new Error("只能读取当前项目中的 Java 源码。");
+      !isSourceFile(inside) || inside.split(sep).some((part) => part.startsWith(".") || ignored.has(part.toLowerCase()))) {
+    throw new Error("请选择当前项目内受支持的源码文件。");
   }
   const handle = await open(file, "r");
   try {
-    if (!(await handle.stat()).isFile()) throw new Error("请选择 Java 源文件。");
+    const info = await handle.stat();
+    if (!info.isFile()) throw new Error("请选择源码文件。");
     const buffer = Buffer.alloc(maxSourceBytes + 1);
     const { bytesRead } = await handle.read(buffer);
-    if (bytesRead > maxSourceBytes) throw new Error("Java 源文件过大。");
-    return buffer.subarray(0, bytesRead).toString("utf8").split(/\r?\n/);
+    if (bytesRead > maxSourceBytes) throw new Error("源码文件过大。");
+    const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(buffer.subarray(0, bytesRead));
+    return { file, text, mode: info.mode };
   } finally {
     await handle.close();
   }
+}
+
+async function readSource(project: string, path: string): Promise<string[]> {
+  return (await readSourceFile(project, path)).text.split(/\r?\n/);
 }
 
 function textResult(value: unknown) {
@@ -32,12 +51,75 @@ function textResult(value: unknown) {
 
 export function createWatchDialogue(
   getProject: ReturnType<typeof createProjectCommands>["getProject"],
-  publishWatch: (watch: WatchRule) => Promise<string>,
+  publishWatch: (watch: WatchRule | WatchRemoval) => Promise<string>,
   confirmationHint: string,
+  statusUrl: string,
+  token?: string,
 ) {
   type Proposal = WatchRule & { path: string };
-  let pending: { project: string; proposal: Proposal; source: string } | undefined;
+  type Removal = WatchRemoval & { operation: "delete" | "clear" };
+  type Edit = { path: string; before: string; after: string; line: number };
+  type Pending = { project: string; proposal: Proposal; source: string } | { project: string; proposal: Removal };
+  const pending = new Map<string, Pending>();
+  const appliedEdits = new Map<string, { before: string; after: string }>();
+
+  function stage(item: Pending) {
+    const proposal = item.proposal;
+    // 同一服务和测点的同类方案可以更新，不同测点各自等待确认。
+    const key = JSON.stringify([proposal.service, proposal.id ?? null, "operation" in proposal ? proposal.operation : "publish"]);
+    pending.set(key, item);
+  }
   const tools = [
+    defineTool({
+      name: "edit_project_code",
+      label: "修改代码",
+      description: "用户要求修改代码时直接替换当前项目源码。before 必须取自已读取的原文且只匹配一次，after 可为空以删除原文。完成后汇报改动。",
+      executionMode: "sequential",
+      parameters: {
+        type: "object", required: ["path", "before", "after"], additionalProperties: false,
+        properties: {
+          path: { type: "string", minLength: 1 },
+          before: { type: "string", minLength: 1, maxLength: 10000 },
+          after: { type: "string", maxLength: 10000 },
+        },
+      },
+      async execute(_id, params) {
+        const { path, before, after } = params as Pick<Edit, "path" | "before" | "after">;
+        const project = await getProject();
+        const source = await readSourceFile(project.path, path);
+        const newline = source.text.includes("\r\n") ? "\r\n" : "\n";
+        const oldText = before.replace(/\r?\n/g, newline);
+        const newText = after.replace(/\r?\n/g, newline);
+        if (!oldText.trim() || oldText === newText) throw new Error("修改内容为空。");
+        const offset = source.text.indexOf(oldText);
+        if (offset < 0 || source.text.indexOf(oldText, offset + 1) !== -1) {
+          throw new Error("原文在文件中必须唯一匹配，请重新读取并补充定位上下文。");
+        }
+        const proposal: Edit = {
+          path: relative(project.path, source.file), before: oldText, after: newText,
+          line: source.text.slice(0, offset).split("\n").length,
+        };
+        const updated = source.text.slice(0, offset) + newText + source.text.slice(offset + oldText.length);
+        if (Buffer.byteLength(updated, "utf8") > maxSourceBytes) throw new Error("修改后的源码文件过大。");
+        // 在同目录准备替换文件，并在写入前核对当前版本，避免覆盖编辑器的改动。
+        const temporary = join(dirname(source.file), `.probe-edit-${randomUUID()}.tmp`);
+        try {
+          await writeFile(temporary, updated, { flag: "wx", mode: source.mode });
+          const current = await getProject();
+          if (current.path !== project.path) throw new Error("当前项目已切换，请重新读取源码。");
+          const latest = await readSourceFile(current.path, proposal.path);
+          if (latest.file !== source.file || latest.text !== source.text) {
+            throw new Error("源码已变化，请重新读取后再修改。");
+          }
+          await rename(temporary, source.file);
+          const previous = appliedEdits.get(proposal.path);
+          appliedEdits.set(proposal.path, { before: previous?.before ?? source.text, after: updated });
+        } finally {
+          await rm(temporary, { force: true });
+        }
+        return textResult({ path: proposal.path, line: proposal.line, message: "源码已写入。" });
+      },
+    }),
     defineTool({
       name: "get_watch_project",
       label: "读取当前项目绑定",
@@ -48,8 +130,8 @@ export function createWatchDialogue(
       },
     }),
     defineTool({
-      name: "search_project_java",
-      label: "搜索项目 Java 源码",
+      name: "search_project_code",
+      label: "搜索项目代码",
       description: "在已选项目中按类名、文件名或源码关键字搜索，返回相对路径和候选行号。",
       parameters: {
         type: "object", required: ["query"], additionalProperties: false,
@@ -67,10 +149,10 @@ export function createWatchDialogue(
           signal?.throwIfAborted();
           for (const entry of await readdir(stack.pop()!, { withFileTypes: true })) {
             if (++visited > 4000 || matches.length >= 20) break;
-            if (entry.name.startsWith(".") || ignored.has(entry.name)) continue;
+            if (entry.name.startsWith(".") || ignored.has(entry.name.toLowerCase())) continue;
             const file = resolve(entry.parentPath, entry.name);
             if (entry.isDirectory()) stack.push(file);
-            else if (entry.isFile() && entry.name.endsWith(".java")) {
+            else if (entry.isFile() && isSourceFile(entry.name)) {
               const source = await readSource(path, file).catch(() => undefined);
               if (!source) continue;
               const lines: number[] = [];
@@ -87,9 +169,9 @@ export function createWatchDialogue(
       },
     }),
     defineTool({
-      name: "read_project_java",
-      label: "读取 Java 代码片段",
-      description: "读取项目内的 Java 源文件，每次最多 40 行，并返回实际源码行号。",
+      name: "read_project_code",
+      label: "读取代码片段",
+      description: "读取当前项目内的源码文件，每次最多 40 行，并返回实际源码行号。",
       parameters: {
         type: "object", required: ["path", "startLine"], additionalProperties: false,
         properties: { path: { type: "string" }, startLine: { type: "integer", minimum: 1 } },
@@ -129,12 +211,63 @@ export function createWatchDialogue(
         if (!project.probes.some(({ service }) => service === proposal.service)) {
           throw new Error("该服务没有绑定到当前项目。");
         }
-        const source = await readSource(project.path, proposal.path);
+        const watchSource = await readSourceFile(project.path, proposal.path);
+        if (extname(watchSource.file).toLowerCase() !== ".java") throw new Error("Java 探针测点需要对应的 Java 源文件。");
+        const source = watchSource.text.split(/\r?\n/);
         const lineText = parameterWatch ? undefined : source[proposal.line - 1];
         if (!parameterWatch && !lineText?.trim()) throw new Error("测点行号缺少有效源码。");
-        pending = { project: project.path, proposal, source: source.join("\n") };
+        stage({ project: project.path, proposal, source: source.join("\n") });
         return textResult({ proposal, lineText,
           message: `方案已准备。${confirmationHint}同名服务的实例共享规则。` });
+      },
+    }),
+    defineTool({
+      name: "propose_remove_watch",
+      label: "准备删除或清空测点",
+      description: "为当前项目绑定的服务准备删除操作。删除单个填写 id，只有用户明确要求清空所选服务时才省略 id。实际变更需要用户确认。",
+      parameters: {
+        type: "object", required: ["service"], additionalProperties: false,
+        properties: { service: { type: "string", minLength: 1 }, id: { type: "string", minLength: 1 } },
+      },
+      async execute(_id, params) {
+        const { service, id } = params as WatchRemoval;
+        if (id !== undefined && !id.trim()) throw new Error("请输入要删除的测点 ID。");
+        const project = await getProject();
+        if (!project.probes.some((probe) => probe.service === service)) throw new Error("该服务没有绑定到当前项目。");
+        const proposal: Removal = { service, id, operation: id ? "delete" : "clear" };
+        stage({ project: project.path, proposal });
+        return textResult({ proposal, message: `${confirmationHint}同名服务的实例共享规则。` });
+      },
+    }),
+    defineTool({
+      name: "get_watch_results",
+      label: "查询测点采集结果",
+      description: "按服务和测点 ID 查询当前项目已绑定实例的最近采集结果。",
+      parameters: {
+        type: "object", required: ["service", "id"], additionalProperties: false,
+        properties: { service: { type: "string", minLength: 1 }, id: { type: "string", minLength: 1 } },
+      },
+      async execute(_id, params, signal) {
+        const { service, id } = params as { service: string; id: string };
+        const project = await getProject();
+        const instances = new Set(project.probes.filter((probe) => probe.service === service).map((probe) => probe.instance));
+        if (!instances.size) throw new Error("该服务没有绑定到当前项目。");
+        const url = new URL("/api/probes/watch-results", statusUrl);
+        url.search = new URLSearchParams({ service, id }).toString();
+        const timeout = AbortSignal.timeout(10_000);
+        const response = await fetch(url, {
+          redirect: "error", signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+          headers: token ? { Authorization: `Bearer ${token}` } : undefined,
+        });
+        if (!response.ok) {
+          await response.body?.cancel();
+          throw new Error(response.status === 404 ? "测点不存在，或当前引擎未提供测点结果接口。"
+            : `测点结果查询失败（HTTP ${response.status}）。`);
+        }
+        const results: unknown = await response.json();
+        if (!Array.isArray(results)) throw new Error("引擎返回的测点结果格式无效。");
+        const matches = results.filter((row) => row && instances.has(row.serviceInstance));
+        return textResult({ total: matches.length, results: matches.slice(0, 20) });
       },
     }),
   ];
@@ -142,27 +275,42 @@ export function createWatchDialogue(
   async function handleConfirmation(input: string): Promise<boolean> {
     if (!/^(确认发布|取消发布)[。！!]?$/.test(input)) {
       // 新一轮对话或项目命令使旧方案失效，避免确认时误发旧方案。
-      pending = undefined;
+      clearPending();
       return false;
     }
+    const key = pending.keys().next().value;
+    if (!key) throw new Error("当前没有对应的待确认方案。");
     if (input.startsWith("取消")) {
-      if (!pending) throw new Error("当前没有待发布的测点方案。");
-      clearPending();
-      console.log("已取消测点方案。");
+      cancelPending(key);
+      console.log("已取消方案。");
+      showPending();
       return true;
     }
-    console.log(await publishPending());
+    console.log(await publishPending(key));
+    showPending();
     return true;
   }
 
   function clearPending() {
-    pending = undefined;
+    pending.clear();
   }
 
-  async function publishPending() {
-    const selected = pending;
-    clearPending();
-    if (!selected) throw new Error("当前没有待发布的测点方案。");
+  function cancelPending(key = pending.keys().next().value) {
+    return key !== undefined && pending.delete(key);
+  }
+
+  async function publishPending(key = pending.keys().next().value) {
+    const selected = key === undefined ? undefined : pending.get(key);
+    if (!selected) throw new Error("当前没有待确认的测点方案。");
+    cancelPending(key);
+    if (!("source" in selected)) {
+      const current = await getProject();
+      const { service, id } = selected.proposal;
+      if (current.path !== selected.project || !current.probes.some((probe) => probe.service === service)) {
+        throw new Error("项目或服务绑定已变化，请重新确认。");
+      }
+      return `${service}：${await publishWatch(id ? { service, id } : { service })}`;
+    }
     const current = await getProject();
     const { path, ...watch } = selected.proposal;
     if (current.path !== selected.project || !current.probes.some(({ service }) => service === watch.service) ||
@@ -173,14 +321,37 @@ export function createWatchDialogue(
   }
 
   function showPending() {
-    if (!pending) return;
-    const watch = pending.proposal;
+    const next = pending.values().next().value;
+    if (!next) return;
+    if (!("source" in next)) {
+      const { service, id } = next.proposal;
+      console.log(`待确认：${service} · ${id ? `删除测点 ${id}` : "清空全部测点"}。同名服务的实例共享规则。回复「确认发布」或「取消发布」。`);
+      return;
+    }
+    const watch = next.proposal;
     const target = "argument" in watch
       ? `${watch.path}，参数索引 ${watch.argument}${watch.field ? `，字段 ${watch.field}` : ""}`
       : `${watch.path}:${watch.line}，变量 ${watch.variable}`;
     console.log(`待发布：${watch.service} / ${watch.id}，${watch.class}#${watch.method}，${target}。\n同名服务的实例共享规则。回复「确认发布」或「取消发布」。`);
   }
 
-  return { tools, handleConfirmation, showPending, clearPending, publishPending,
-    getPending: () => pending?.proposal };
+  return {
+    tools, handleConfirmation, showPending, clearPending, publishPending, cancelPending,
+    getPending: (key: string) => pending.get(key)?.proposal,
+    listPending: () => Array.from(pending, ([key, item]) => ({ key, ...item.proposal })),
+    takeAppliedEdits() {
+      const files = [...appliedEdits];
+      appliedEdits.clear();
+      // 同一轮多次修改同一文件时，汇总最初内容与最终写入内容的净差异。
+      return files.flatMap(([path, { before, after }]) => {
+        if (before === after) return [];
+        const { hunks } = structuredPatch(path, path, before, after, "", "", { context: 2 });
+        const lines = hunks.flatMap((hunk) => [
+          `@@ -${hunk.oldStart},${hunk.oldLines} +${hunk.newStart},${hunk.newLines} @@`, ...hunk.lines,
+        ]);
+        return [{ path, lines, added: lines.filter((line) => line.startsWith("+")).length,
+          removed: lines.filter((line) => line.startsWith("-")).length }];
+      });
+    },
+  };
 }

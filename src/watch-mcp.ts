@@ -10,13 +10,15 @@ export type WatchRule = WatchTarget & (
   { argument: number; field?: string }
 );
 
+export type WatchRemoval = { service: string; id?: string };
+
 export function createWatchPublisher(endpoint: string, token?: string) {
   const url = new URL(endpoint);
   if (!["http:", "https:"].includes(url.protocol) || url.username || url.password) {
     throw new Error("PROBE_ENGINE_MCP_URL 必须是无内嵌凭据的 HTTP(S) 地址。");
   }
 
-  return async (watch: WatchRule): Promise<string> => {
+  return async (watch: WatchRule | WatchRemoval): Promise<string> => {
     if (!token?.trim()) throw new Error("请在 .env 设置 PROBE_ENGINE_MCP_TOKEN。");
     const signal = AbortSignal.timeout(10_000);
     let id = 0;
@@ -61,7 +63,8 @@ export function createWatchPublisher(endpoint: string, token?: string) {
     });
     if (initialized?.protocolVersion !== "2025-11-25") throw new Error("引擎 MCP 协议版本不受支持。");
     await send("notifications/initialized", {}, true);
-    const name = "argument" in watch ? "set_argument_watch" : "set_line_watch";
+    const name = "argument" in watch ? "set_argument_watch" : "line" in watch
+      ? "set_line_watch" : watch.id ? "delete_watch" : "clear_watches";
     const result = await send("tools/call", { name, arguments: watch });
     const message = result?.content?.find((item) => item.type === "text")?.text;
     if (result?.isError || !message) throw new Error(message || "引擎未返回测点发布结果。");

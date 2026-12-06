@@ -49,6 +49,10 @@ async function main() {
           if (wroteText) process.stdout.write("\n");
           wroteText = false;
           console.error(`本轮对话失败：${formatError(error)}`);
+        } finally {
+          for (const edit of dialogue.takeAppliedEdits()) {
+            console.log(`${edit.path} (+${edit.added} -${edit.removed})\n${edit.lines.join("\n")}`);
+          }
         }
       }
       if (terminal) input.prompt();
