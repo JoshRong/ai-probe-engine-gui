@@ -10,6 +10,7 @@ interface PublishProposal {
 }
 type Proposal = { key: string } & (PublishProposal | { service: string; id?: string; operation: "delete" | "clear" });
 type CodeEdit = { path: string; lines: string[]; added: number; removed: number };
+type ReproductionUpdate = { state: "waiting" | "analyzing" | "done" | "stopped" | "error"; message?: string };
 type Message = { role: "user" | "assistant" | "notice"; body: string; edits?: CodeEdit[] };
 interface Conversation { file: string; title: string }
 type WatchItem = Omit<PublishProposal, "path"> & { enabled: boolean };
@@ -18,6 +19,7 @@ type ProjectView = Project & { messages: Message[]; conversations: Conversation[
 const api = (window as Window & { probeDesktop: {
   request<T>(action: string, payload?: unknown): Promise<T>;
   onChatUpdate(callback: (delta: string) => void): () => void;
+  onReproduction(callback: (update: ReproductionUpdate) => void): () => void;
 } }).probeDesktop;
 
 const project = ref<Project>();
@@ -38,9 +40,13 @@ const proposals = ref<Proposal[]>([]);
 const proposalMessageIndex = ref<number>();
 const prompt = ref("");
 const error = ref("");
-const busy = ref("");
+const requestBusy = ref("");
+const reproductionState = ref<ReproductionUpdate["state"]>();
+const busy = computed(() => requestBusy.value || (reproductionState.value === "analyzing" ? "正在分析复现结果" : ""));
 const ready = ref(false);
+const workspace = ref<HTMLElement>();
 const thread = ref<HTMLElement>();
+const composer = ref<HTMLFormElement>();
 const activeAssistantMessage = ref<number>();
 const projectName = computed(() => project.value && folderName(project.value.path));
 // 以当前项目的绑定为准，探针快照只提供在线状态。
@@ -77,14 +83,14 @@ function errorMessage(failure: unknown) {
 
 async function run(label: string, action: () => Promise<void>) {
   if (busy.value) return;
-  busy.value = label;
+  requestBusy.value = label;
   error.value = "";
   try {
     await action();
   } catch (failure) {
     error.value = errorMessage(failure);
   } finally {
-    busy.value = "";
+    requestBusy.value = "";
   }
 }
 
@@ -204,7 +210,13 @@ function toggleBinding(probe: Binding) {
 }
 
 function scrollThread() {
-  void nextTick(() => thread.value?.scrollTo({ top: thread.value.scrollHeight }));
+  void nextTick(() => {
+    const panel = workspace.value;
+    if (!panel || !thread.value || !composer.value) return;
+    // 三栏共用滚动容器，定位到消息末尾并给输入框留出空间。
+    const offset = thread.value.getBoundingClientRect().bottom - panel.getBoundingClientRect().bottom;
+    panel.scrollTo({ top: panel.scrollTop + offset + composer.value.offsetHeight + 20 });
+  });
 }
 
 function handleComposerKeydown(event: KeyboardEvent) {
@@ -259,8 +271,27 @@ function decide(proposal: Proposal, publish: boolean) {
   });
 }
 
+function cancelReproduction() {
+  return run("正在取消等待", async () => { await api.request("reproduction:stop"); });
+}
+
 let unsubscribe: (() => void) | undefined;
+let unsubscribeReproduction: (() => void) | undefined;
 onMounted(async () => {
+  unsubscribeReproduction = api.onReproduction(({ state, message }) => {
+    const wasAnalyzing = reproductionState.value === "analyzing";
+    reproductionState.value = state;
+    if (state === "analyzing") {
+      messages.value.push({ role: "notice", body: message || "已收到新的测点结果。" }, { role: "assistant", body: "" });
+      activeAssistantMessage.value = messages.value.length - 1;
+      scrollThread();
+    } else if (wasAnalyzing) {
+      const index = activeAssistantMessage.value;
+      activeAssistantMessage.value = undefined;
+      if (index !== undefined && !messages.value[index]?.body) messages.value.splice(index, 1);
+    }
+    if (state === "error") error.value = message || "等待复现失败。";
+  });
   unsubscribe = api.onChatUpdate((delta) => {
     const index = activeAssistantMessage.value;
     if (index === undefined) return;
@@ -274,7 +305,10 @@ onMounted(async () => {
   });
   if (ready.value) await refreshProbes();
 });
-onUnmounted(() => unsubscribe?.());
+onUnmounted(() => {
+  unsubscribe?.();
+  unsubscribeReproduction?.();
+});
 </script>
 
 <template>
@@ -283,7 +317,7 @@ onUnmounted(() => unsubscribe?.());
     <div class="runtime" role="status"><span :class="['dot', { live: ready }]"></span>{{ busy || (ready ? '助手就绪' : '助手未就绪') }}</div>
   </header>
   <p v-if="error" class="error" role="alert">{{ error }}</p>
-  <main class="workspace">
+  <main ref="workspace" class="workspace">
     <aside class="sidebar" aria-label="项目与探针">
       <section class="project">
         <div class="section-header">
@@ -313,7 +347,10 @@ onUnmounted(() => unsubscribe?.());
     </aside>
 
     <section class="conversation" aria-label="对话">
-      <div class="conversation-heading"><h2>对话</h2><span class="muted">{{ projectName || '通用会话' }}</span></div>
+      <div class="conversation-heading">
+        <h2>对话</h2>
+        <span class="muted">{{ projectName || '通用会话' }}</span>
+      </div>
       <div ref="thread" class="thread" aria-live="polite">
         <div v-if="!messages.length" class="welcome">
           <div class="wave" aria-hidden="true">⌁</div>
@@ -354,8 +391,14 @@ onUnmounted(() => unsubscribe?.());
           </div>
           </template>
         </article>
+        <div v-if="reproductionState === 'waiting'" class="reproduction-status">
+          <span class="reproduction-loading" role="status">
+            <span class="reproduction-spinner" aria-hidden="true"></span>等待复现
+          </span>
+          <button class="plain" :disabled="!!busy" @click="cancelReproduction">取消等待</button>
+        </div>
       </div>
-      <form class="composer" @submit.prevent="send">
+      <form ref="composer" class="composer" @submit.prevent="send">
         <textarea v-model="prompt" aria-label="对话消息" placeholder="描述你想观察的业务行为…" maxlength="16000" rows="2"
           @keydown="handleComposerKeydown"></textarea>
         <button class="primary" :disabled="!ready || !!busy || !prompt.trim()" type="submit">发送</button>

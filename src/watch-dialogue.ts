@@ -55,15 +55,19 @@ export function createWatchDialogue(
   confirmationHint: string,
   statusUrl: string,
   token?: string,
+  enableReproduction = false,
 ) {
   type Proposal = WatchRule & { path: string };
   type Removal = WatchRemoval & { operation: "delete" | "clear" };
   type Edit = { path: string; before: string; after: string; line: number };
   type Pending = { project: string; proposal: Proposal; source: string } | { project: string; proposal: Removal };
   const pending = new Map<string, Pending>();
+  const reproductionTargets = new Set<string>();
+  let automaticAnalysis = false;
   const appliedEdits = new Map<string, { before: string; after: string }>();
 
   function stage(item: Pending) {
+    if (automaticAnalysis) throw new Error("自动复现分析仅可读取数据。");
     const proposal = item.proposal;
     // 同一服务和测点的同类方案可以更新，不同测点各自等待确认。
     const key = JSON.stringify([proposal.service, proposal.id ?? null, "operation" in proposal ? proposal.operation : "publish"]);
@@ -84,6 +88,7 @@ export function createWatchDialogue(
         },
       },
       async execute(_id, params) {
+        if (automaticAnalysis) throw new Error("自动复现分析仅可读取数据。");
         const { path, before, after } = params as Pick<Edit, "path" | "before" | "after">;
         const project = await getProject();
         const source = await readSourceFile(project.path, path);
@@ -240,6 +245,23 @@ export function createWatchDialogue(
       },
     }),
     defineTool({
+      name: "wait_for_reproduction",
+      label: "安排等待复现",
+      description: "为刚准备的测点安排等待复现。用户确认发布后，桌面端每秒读取一次新采集结果，并自动交给助手分析。先调用 propose_watch，然后为需要等待的测点调用此工具。工具立即返回，用户随后去复现。",
+      parameters: {
+        type: "object", required: ["service", "id"], additionalProperties: false,
+        properties: { service: { type: "string", minLength: 1 }, id: { type: "string", minLength: 1 } },
+      },
+      async execute(_id, params) {
+        if (!enableReproduction || automaticAnalysis) throw new Error("当前会话无法安排等待复现。");
+        const { service, id } = params as { service: string; id: string };
+        const key = JSON.stringify([service, id, "publish"]);
+        if (!pending.has(key)) throw new Error("请先准备同一服务和 ID 的测点方案。");
+        reproductionTargets.add(key);
+        return textResult({ service, id, message: "已安排。用户确认发布后，去应用复现问题即可。" });
+      },
+    }),
+    defineTool({
       name: "get_watch_results",
       label: "查询测点采集结果",
       description: "按服务和测点 ID 查询当前项目已绑定实例的最近采集结果。",
@@ -293,6 +315,7 @@ export function createWatchDialogue(
 
   function clearPending() {
     pending.clear();
+    reproductionTargets.clear();
   }
 
   function cancelPending(key = pending.keys().next().value) {
@@ -336,9 +359,12 @@ export function createWatchDialogue(
   }
 
   return {
-    tools, handleConfirmation, showPending, clearPending, publishPending, cancelPending,
+    tools: enableReproduction ? tools : tools.filter((tool) => tool.name !== "wait_for_reproduction"),
+    handleConfirmation, showPending, clearPending, publishPending, cancelPending,
     getPending: (key: string) => pending.get(key)?.proposal,
     listPending: () => Array.from(pending, ([key, item]) => ({ key, ...item.proposal })),
+    shouldWaitForReproduction: (key: string) => reproductionTargets.delete(key),
+    setAutomaticAnalysis(value: boolean) { automaticAnalysis = value; },
     takeAppliedEdits() {
       const files = [...appliedEdits];
       appliedEdits.clear();

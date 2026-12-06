@@ -53,7 +53,7 @@ export async function createProbeAssistant(workspace = process.cwd(), client: "t
   const confirmationHint = client === "desktop"
     ? "请用户核对后点击这条回复下方的确认或取消按钮。"
     : "请用户核对后回复「确认发布」或「取消发布」。";
-  const dialogue = createWatchDialogue(project.getProject, publishWatch, confirmationHint, statusUrl, token);
+  const dialogue = createWatchDialogue(project.getProject, publishWatch, confirmationHint, statusUrl, token, client === "desktop");
   const tools = [healthTool, probesTool, ...dialogue.tools];
   const modelRuntime = await ModelRuntime.create();
   const defaultModel = provider === "deepseek" ? "deepseek-flash" : "gpt-5-mini";
@@ -70,7 +70,9 @@ export async function createProbeAssistant(workspace = process.cwd(), client: "t
     getPrompts: () => ({ prompts: [], diagnostics: [] }),
     getThemes: () => ({ themes: [], diagnostics: [] }),
     getAgentsFiles: () => ({ agentsFiles: [] }),
-    getSystemPrompt: () => SYSTEM_PROMPT + confirmationHint,
+    getSystemPrompt: () => SYSTEM_PROMPT + confirmationHint + (client === "desktop"
+      ? "排查需要用户操作才能复现的问题时，准备测点后用 wait_for_reproduction 安排等待。告知用户确认发布后去复现，工作台会自动把新的采集结果送来。收到自动采集结果时，结合当前对话解释结果，不要自动修改代码或修改测点。"
+      : ""),
     getSystemPromptSource: () => undefined,
     getAppendSystemPrompt: () => [],
     getAppendSystemPromptSources: () => [],

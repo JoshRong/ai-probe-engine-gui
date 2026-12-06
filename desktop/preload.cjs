@@ -7,4 +7,9 @@ contextBridge.exposeInMainWorld("probeDesktop", {
     ipcRenderer.on("probe:chat-update", listener);
     return () => ipcRenderer.removeListener("probe:chat-update", listener);
   },
+  onReproduction: (callback) => {
+    const listener = (_event, update) => callback(update);
+    ipcRenderer.on("probe:reproduction", listener);
+    return () => ipcRenderer.removeListener("probe:reproduction", listener);
+  },
 });
