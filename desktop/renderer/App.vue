@@ -77,14 +77,17 @@ async function run(label: string, action: () => Promise<void>) {
 
 function chooseProject(path?: string) {
   return run(path ? "正在切换项目" : "正在选择项目目录", async () => {
-    const selected = await api.request<Project | undefined>(path ? "project:select" : "project:add", path);
-    if (!selected) return;
+    const result = await api.request<(Project & { messages: Message[] }) | undefined>(
+      path ? "project:select" : "project:add", path,
+    );
+    if (!result) return;
+    const { messages: history, ...selected } = result;
     if (!projects.value.includes(selected.path)) {
       projects.value = [...projects.value, selected.path].sort((a, b) => a.localeCompare(b));
     }
     if (project.value?.path === selected.path) return;
     project.value = selected;
-    if (!projectThreads.has(selected.path)) projectThreads.set(selected.path, []);
+    if (!projectThreads.has(selected.path)) projectThreads.set(selected.path, history);
     messages.value = projectThreads.get(selected.path)!;
     proposal.value = undefined;
     serviceQuery.value = "";

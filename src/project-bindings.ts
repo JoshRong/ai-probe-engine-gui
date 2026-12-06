@@ -150,5 +150,8 @@ export function createProjectCommands(
     return true;
   }
 
-  return { handleCommand, getProject, selectProject, listProjects };
+  return {
+    handleCommand, getProject, selectProject, listProjects,
+    conversationFile: (path: string) => join(storage, hashKey(path), "conversation.jsonl"),
+  };
 }

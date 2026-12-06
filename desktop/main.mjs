@@ -13,6 +13,18 @@ let activeRuntime;
 let busy = false;
 let selectedPath;
 
+function visibleMessages(session) {
+  // 从完整分支提取聊天文本，已压缩的早期消息也能显示在界面上。
+  return session.sessionManager.getBranch().flatMap((entry) => {
+    if (entry.type !== "message") return [];
+    const { role, content } = entry.message;
+    if (role !== "user" && role !== "assistant") return [];
+    const body = typeof content === "string" ? content
+      : content.filter((item) => item.type === "text").map((item) => item.text).join("\n");
+    return body ? [{ role, body }] : [];
+  });
+}
+
 async function startAssistant() {
   try {
     loadEnvFile(fileURLToPath(new URL("../.env", import.meta.url)));
@@ -65,7 +77,7 @@ ipcMain.handle("probe:request", async (event, action, payload) => {
           await runtime.switchConversation(selection.path);
           selectedPath = selection.path;
         }
-        return selection;
+        return { ...selection, messages: visibleMessages(runtime.session) };
       }
       case "probes":
         return await runtime.queryProbes();

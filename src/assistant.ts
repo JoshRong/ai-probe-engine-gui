@@ -72,11 +72,11 @@ export async function createProbeAssistant(workspace = process.cwd(), client: "t
     extendResources: () => {},
     reload: async () => {},
   };
-  const createConversation = () => createAgentSession({
+  const createConversation = (sessionManager = SessionManager.inMemory()) => createAgentSession({
     model,
     modelRuntime,
     resourceLoader,
-    sessionManager: SessionManager.inMemory(),
+    sessionManager,
     settingsManager: SettingsManager.inMemory(),
     tools: tools.map((tool) => tool.name),
     customTools: tools,
@@ -88,10 +88,13 @@ export async function createProbeAssistant(workspace = process.cwd(), client: "t
     get session() { return session; },
     project, dialogue, queryProbes, statusUrl, token,
     async switchConversation(path: string) {
-      // 每个目录使用独立会话，回到项目时继续本次运行中的对话。
+      // 桌面版使用 Pi 原生会话文件，同时恢复可见消息和模型上下文。
       let next = conversations.get(path);
       if (!next) {
-        next = (await createConversation()).session;
+        const manager = client === "desktop"
+          ? SessionManager.open(project.conversationFile(path), undefined, path)
+          : SessionManager.inMemory();
+        next = (await createConversation(manager)).session;
         conversations.set(path, next);
       }
       session = next;
