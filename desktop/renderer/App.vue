@@ -1,6 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, onUnmounted, ref } from "vue";
-import JsonValue from "./JsonValue.vue";
+import { computed, nextTick, onMounted, onUnmounted, reactive, ref } from "vue";
 
 interface Binding { service: string; instance: string }
 interface Probe extends Binding { status: "online" | "offline"; lastSeenAt: string }
@@ -16,8 +15,12 @@ const api = (window as Window & { probeDesktop: {
 } }).probeDesktop;
 
 const project = ref<Project>();
+const projects = ref<string[]>([]);
 const probes = ref<Probe[]>([]);
+const bindingDialog = ref<HTMLDialogElement>();
+const serviceQuery = ref("");
 const messages = ref<Message[]>([]);
+const projectThreads = reactive(new Map<string, Message[]>());
 const proposal = ref<Proposal>();
 const proposalMessageIndex = ref<number>();
 const prompt = ref("");
@@ -25,39 +28,37 @@ const error = ref("");
 const busy = ref("");
 const ready = ref(false);
 const thread = ref<HTMLElement>();
-const traceIds = ref<string[]>([]);
-const traceId = ref("");
-const snapshots = ref<string[]>([]);
-const inspected = ref(false);
 const activeAssistantMessage = ref<number>();
-const formattedSnapshots = computed(() => snapshots.value.map(parseSnapshot));
-const projectName = computed(() => project.value?.path.split(/[/\\]/).filter(Boolean).at(-1));
-const online = computed(() => probes.value.filter((probe) => probe.status === "online").length);
-const displayedProbes = computed(() => [
-  ...probes.value,
-  ...(project.value?.probes.filter((binding) => !probes.value.some((probe) => sameProbe(probe, binding))) ?? []),
-]);
+const projectName = computed(() => project.value && folderName(project.value.path));
+// 以当前项目的绑定为准，探针快照只提供在线状态。
+const boundProbes = computed(() => (project.value?.probes ?? []).map((binding) => ({
+  ...binding,
+  status: probes.value.find((probe) => sameProbe(probe, binding))?.status,
+})));
+const online = computed(() => boundProbes.value.filter((probe) => probe.status === "online").length);
+const matchingProbes = computed(() => {
+  const query = serviceQuery.value.trim().toLowerCase();
+  // 默认只展示最近上报的实例，搜索时仍可找到较早上报的探针。
+  const matches = probes.value.filter((probe) => !isBound(probe) &&
+    (!query || probe.service.toLowerCase().includes(query) || probe.instance.toLowerCase().includes(query)));
+  matches.sort((a, b) => (Date.parse(b.lastSeenAt) || 0) - (Date.parse(a.lastSeenAt) || 0));
+  return query ? matches : matches.slice(0, 8);
+});
 
 function sameProbe(left: Binding, right: Binding) {
   return left.service === right.service && left.instance === right.instance;
 }
 
-function isBound(probe: Binding) {
-  return project.value?.probes.some((binding) => sameProbe(binding, probe)) ?? false;
+function folderName(path: string) {
+  return path.split(/[/\\]/).filter(Boolean).at(-1) || path;
 }
 
-function parseSnapshot(snapshot: string) {
-  // 对象和数组可按字段展开；旧版类名占位符仍按原文显示。
-  const title = snapshot.split("\n")[0] || "测点快照";
-  const index = snapshot.indexOf(" = ");
-  if (index < 0) return { title, text: snapshot };
-  const value = snapshot.slice(index + 3).trim();
-  if (!value.startsWith("{") && !value.startsWith("[")) return { title, text: snapshot };
-  try {
-    return { title, label: snapshot.slice(title.length + 1, index), data: JSON.parse(value) as unknown };
-  } catch {
-    return { title, text: snapshot };
-  }
+function threadTitle(path: string) {
+  return projectThreads.get(path)?.find((message) => message.role === "user")?.body;
+}
+
+function isBound(probe: Binding) {
+  return project.value?.probes.some((binding) => sameProbe(binding, probe)) ?? false;
 }
 
 async function run(label: string, action: () => Promise<void>) {
@@ -74,13 +75,21 @@ async function run(label: string, action: () => Promise<void>) {
   }
 }
 
-function chooseProject() {
-  return run("正在选择项目", async () => {
-    const selected = await api.request<Project | undefined>("project");
+function chooseProject(path?: string) {
+  return run(path ? "正在切换项目" : "正在选择项目目录", async () => {
+    const selected = await api.request<Project | undefined>(path ? "project:select" : "project:add", path);
     if (!selected) return;
+    if (!projects.value.includes(selected.path)) {
+      projects.value = [...projects.value, selected.path].sort((a, b) => a.localeCompare(b));
+    }
+    if (project.value?.path === selected.path) return;
     project.value = selected;
-    messages.value = [];
+    if (!projectThreads.has(selected.path)) projectThreads.set(selected.path, []);
+    messages.value = projectThreads.get(selected.path)!;
     proposal.value = undefined;
+    serviceQuery.value = "";
+    prompt.value = "";
+    scrollThread();
   });
 }
 
@@ -90,12 +99,20 @@ function refreshProbes() {
   });
 }
 
+function openBindingDialog() {
+  serviceQuery.value = "";
+  bindingDialog.value?.showModal();
+  void refreshProbes();
+}
+
 function toggleBinding(probe: Binding) {
   return run("正在更新绑定", async () => {
-    project.value = await api.request<Project>(isBound(probe) ? "unbind" : "bind", {
+    const bound = isBound(probe);
+    project.value = await api.request<Project>(bound ? "unbind" : "bind", {
       service: probe.service, instance: probe.instance,
     });
     proposal.value = undefined;
+    if (!bound) bindingDialog.value?.close();
   });
 }
 
@@ -139,32 +156,6 @@ function decide(publish: boolean) {
   });
 }
 
-function loadTraces() {
-  return run("正在加载链路", async () => {
-    traceIds.value = await api.request<string[]>("traces");
-    if (traceId.value && !traceIds.value.includes(traceId.value)) {
-      traceId.value = "";
-      snapshots.value = [];
-      inspected.value = false;
-    } else if (traceId.value) {
-      snapshots.value = await api.request<string[]>("snapshots", traceId.value);
-    }
-  });
-}
-
-function loadSnapshots(event: Event) {
-  const id = (event.target as HTMLSelectElement).value;
-  return run("正在读取快照", async () => {
-    traceId.value = id;
-    snapshots.value = [];
-    inspected.value = false;
-    if (id) {
-      snapshots.value = await api.request<string[]>("snapshots", id);
-      inspected.value = true;
-    }
-  });
-}
-
 let unsubscribe: (() => void) | undefined;
 onMounted(async () => {
   unsubscribe = api.onChatUpdate((delta) => {
@@ -174,7 +165,8 @@ onMounted(async () => {
     scrollThread();
   });
   await run("正在初始化", async () => {
-    await api.request("status");
+    const initial = await api.request<{ projects: string[] }>("status");
+    projects.value = initial.projects;
     ready.value = true;
   });
   if (ready.value) await refreshProbes();
@@ -191,29 +183,20 @@ onUnmounted(() => unsubscribe?.());
   <main class="workspace">
     <aside class="sidebar" aria-label="项目与探针">
       <section class="project">
-        <h2>项目</h2>
-        <div v-if="project" class="project-label">
-          <strong>{{ projectName }}</strong>
-          <span :title="project.path">{{ project.path }}</span>
+        <div class="section-header">
+          <h2>项目</h2>
+          <button class="plain" :disabled="!ready || !!busy" @click="chooseProject()">＋ 添加</button>
         </div>
-        <p v-else class="muted">选择 Java 源码目录以定位测点。</p>
-        <button class="outline wide" :disabled="!ready || !!busy" @click="chooseProject">{{ project ? '切换目录' : '选择项目目录' }}</button>
-      </section>
-      <section class="probe-section">
-        <div class="section-header"><h2>探针</h2><button class="plain" :disabled="!ready || !!busy" @click="refreshProbes">刷新</button></div>
-        <p class="muted">{{ online }} 个在线 · {{ project?.probes.length ?? 0 }} 个已绑定</p>
-        <p v-if="!displayedProbes.length" class="empty-small">暂无探针</p>
-        <ul class="probes">
-          <li v-for="probe in displayedProbes" :key="JSON.stringify([probe.service, probe.instance])">
-            <div class="probe-main">
-              <span :class="['dot', { live: 'status' in probe && probe.status === 'online' }]" aria-hidden="true"></span>
-              <strong>{{ probe.service }}</strong>
-              <span class="probe-status">{{ 'status' in probe ? (probe.status === 'online' ? '在线' : '离线') : '未知' }}</span>
-            </div>
-            <small :title="probe.instance">{{ probe.instance }}</small>
-            <button class="plain bind" :class="{ bound: isBound(probe) }" :disabled="!project || !!busy" @click="toggleBinding(probe)">
-              {{ isBound(probe) ? '已绑定 · 解绑' : '绑定到项目' }}
+        <p v-if="!projects.length" class="empty-small">添加 Java 源码目录以定位测点。</p>
+        <ul v-else class="project-list">
+          <li v-for="path in projects" :key="path" :class="{ current: project?.path === path }">
+            <button class="project-row" :title="path" :aria-current="project?.path === path ? 'true' : undefined"
+              :disabled="!!busy" @click="chooseProject(path)">
+              <span class="folder" aria-hidden="true"></span>
+              <span class="folder-name">{{ folderName(path) }}</span>
             </button>
+            <button v-if="threadTitle(path)" class="project-thread" :title="threadTitle(path)"
+              :disabled="!!busy" @click="chooseProject(path)">{{ threadTitle(path) }}</button>
           </li>
         </ul>
       </section>
@@ -225,15 +208,22 @@ onUnmounted(() => unsubscribe?.());
         <div v-if="!messages.length" class="welcome">
           <div class="wave" aria-hidden="true">⌁</div>
           <h3>你想观察什么？</h3>
-          <p>描述业务行为和想查看的值，助手会从当前项目的 Java 源码里寻找测点。</p>
-          <button class="outline" :disabled="!ready || !!busy" @click="prompt = '我想看保存任务后生成的 ID，帮我找一个合适的测点。'">查找保存任务的测点</button>
         </div>
         <article v-for="(message, index) in messages" :key="index" :class="['message', message.role]">
           <span v-if="message.role !== 'notice'" class="speaker">{{ message.role === 'user' ? '你' : '探针助手' }}</span>
           <div>{{ message.body || '思考中…' }}</div>
-          <div v-if="proposal && index === proposalMessageIndex" class="actions message-actions" aria-label="测点发布确认">
-            <button class="primary" :disabled="!!busy" @click="decide(true)">确认发布</button>
-            <button class="outline" :disabled="!!busy" @click="decide(false)">取消发布</button>
+          <div v-if="proposal && index === proposalMessageIndex" class="message-actions" aria-label="测点发布确认">
+            <dl>
+              <dt>服务 / 测点</dt><dd>{{ proposal.service }} / {{ proposal.id }}</dd>
+              <dt>类与方法</dt><dd>{{ proposal.class }}#{{ proposal.method }}</dd>
+              <dt>源码</dt><dd>{{ proposal.path }}{{ proposal.line ? ':' + proposal.line : '' }}</dd>
+              <dt>采集值</dt><dd>{{ proposal.argument !== undefined ? '参数索引 ' + proposal.argument + (proposal.field ? ' · ' + proposal.field : '') : proposal.variable }}</dd>
+            </dl>
+            <p class="muted">同名服务的实例共享此规则。</p>
+            <div class="actions">
+              <button class="primary" :disabled="!!busy" @click="decide(true)">确认发布</button>
+              <button class="outline" :disabled="!!busy" @click="decide(false)">取消发布</button>
+            </div>
           </div>
         </article>
       </div>
@@ -243,32 +233,56 @@ onUnmounted(() => unsubscribe?.());
       </form>
     </section>
 
-    <aside class="inspector" aria-label="测点与快照">
-      <section>
-        <div class="section-header"><h2>测点方案</h2><span v-if="proposal" class="pending">待确认</span></div>
-        <p v-if="!proposal" class="empty-small">生成方案后，可在这里核对源码位置和采集字段。</p>
+    <aside class="inspector" aria-label="项目探针">
+      <section class="probe-section">
+        <div class="section-header">
+          <h2>项目探针</h2>
+          <div v-if="project">
+            <button class="plain" :disabled="!!busy" @click="refreshProbes">刷新</button>
+            <button class="plain" :disabled="!!busy" aria-label="绑定探针" title="绑定探针"
+              aria-haspopup="dialog" @click="openBindingDialog">＋</button>
+          </div>
+        </div>
+        <p v-if="!project" class="empty-small">选择项目后查看绑定的探针。</p>
+        <p v-else-if="!boundProbes.length" class="empty-small">当前项目尚未绑定探针。</p>
         <template v-else>
-          <dl>
-            <dt>服务 / 测点</dt><dd>{{ proposal.service }} / {{ proposal.id }}</dd>
-            <dt>类与方法</dt><dd>{{ proposal.class }}#{{ proposal.method }}</dd>
-            <dt>源码</dt><dd>{{ proposal.path }}{{ proposal.line ? ':' + proposal.line : '' }}</dd>
-            <dt>采集值</dt><dd>{{ proposal.argument !== undefined ? '参数索引 ' + proposal.argument + (proposal.field ? ' · ' + proposal.field : '') : proposal.variable }}</dd>
-          </dl>
-          <p class="muted">同名服务的实例共享此规则。</p>
+          <p class="muted">{{ online }} 个在线 · {{ boundProbes.length }} 个已绑定</p>
+          <ul class="probes">
+            <li v-for="probe in boundProbes" :key="JSON.stringify([probe.service, probe.instance])">
+              <div class="probe-main">
+                <span :class="['dot', { live: probe.status === 'online' }]" aria-hidden="true"></span>
+                <strong>{{ probe.service }}</strong>
+                <span class="probe-status">{{ probe.status === 'online' ? '在线' : probe.status === 'offline' ? '离线' : '未知' }}</span>
+              </div>
+              <small :title="probe.instance">{{ probe.instance }}</small>
+              <button class="plain bind" :disabled="!!busy" @click="toggleBinding(probe)">解绑</button>
+            </li>
+          </ul>
         </template>
-      </section>
-      <section>
-        <div class="section-header"><h2>链路快照</h2><button class="plain" :disabled="!ready || !!busy" @click="loadTraces">加载链路</button></div>
-        <select aria-label="选择链路" :value="traceId" :disabled="!traceIds.length || !!busy" @change="loadSnapshots">
-          <option value="">{{ traceIds.length ? '选择 Trace ID' : '暂无可选链路' }}</option>
-          <option v-for="id in traceIds" :key="id" :value="id">{{ id }}</option>
-        </select>
-        <p v-if="inspected && !snapshots.length" class="empty-small">这条链路没有上报测点快照。</p>
-        <details v-for="(snapshot, index) in formattedSnapshots" :key="index">
-          <summary>{{ snapshot.title }}</summary>
-          <pre v-if="'text' in snapshot">{{ snapshot.text }}</pre>
-          <JsonValue v-else :label="snapshot.label" :value="snapshot.data" expanded />
-        </details>
+        <dialog ref="bindingDialog" class="binding-search" aria-labelledby="binding-title"
+          @cancel="busy && $event.preventDefault()">
+          <div class="section-header">
+            <h2 id="binding-title">绑定探针</h2>
+            <button class="plain" :disabled="!!busy" @click="bindingDialog?.close()">关闭</button>
+          </div>
+          <input v-model="serviceQuery" type="search" aria-label="搜索探针" placeholder="输入服务名或实例名" autofocus />
+          <p v-if="error" class="empty-small" role="alert">{{ error }}</p>
+          <p v-else-if="busy" class="empty-small" role="status">{{ busy }}</p>
+          <p v-else-if="!matchingProbes.length" class="empty-small">
+            {{ serviceQuery.trim() ? '没有匹配的未绑定实例。' : '暂无可绑定的探针。' }}
+          </p>
+          <p v-else-if="!serviceQuery.trim()" class="muted binding-list-label">最近上报</p>
+          <ul v-if="!busy && !error && matchingProbes.length" class="probes">
+            <li v-for="probe in matchingProbes" :key="JSON.stringify([probe.service, probe.instance])">
+              <div class="probe-main">
+                <strong>{{ probe.service }}</strong>
+                <span class="probe-status">{{ probe.status === 'online' ? '在线' : '离线' }}</span>
+              </div>
+              <small :title="probe.instance">{{ probe.instance }}</small>
+              <button class="plain bind" :disabled="!!busy" @click="toggleBinding(probe)">绑定</button>
+            </li>
+          </ul>
+        </dialog>
       </section>
     </aside>
   </main>

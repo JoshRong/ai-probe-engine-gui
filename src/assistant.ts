@@ -83,13 +83,21 @@ export async function createProbeAssistant(workspace = process.cwd(), client: "t
   });
 
   let { session } = await createConversation();
+  const conversations = new Map<string | undefined, typeof session>([[undefined, session]]);
   return {
     get session() { return session; },
     project, dialogue, queryProbes, statusUrl, token,
-    async resetConversation() {
-      const next = await createConversation();
-      session.dispose();
-      session = next.session;
+    async switchConversation(path: string) {
+      // 每个目录使用独立会话，回到项目时继续本次运行中的对话。
+      let next = conversations.get(path);
+      if (!next) {
+        next = (await createConversation()).session;
+        conversations.set(path, next);
+      }
+      session = next;
+    },
+    dispose() {
+      for (const conversation of conversations.values()) conversation.dispose();
     },
   };
 }

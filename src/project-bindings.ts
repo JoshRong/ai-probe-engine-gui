@@ -11,6 +11,18 @@ function hashKey(value: string): string {
   return createHash("sha256").update(value).digest("hex");
 }
 
+async function saveRecord(directory: string, name: string, record: object) {
+  await mkdir(directory, { recursive: true });
+  // 原子替换独立记录，避免并发写入时读到半个 JSON。
+  const temporary = join(directory, `${randomUUID()}.tmp`);
+  try {
+    await writeFile(temporary, JSON.stringify(record) + "\n", { flag: "wx" });
+    await rename(temporary, join(directory, name));
+  } finally {
+    await rm(temporary, { force: true });
+  }
+}
+
 export function createProjectCommands(
   workspace: string,
   queryProbes: () => Promise<ProbeBinding[]>,
@@ -22,13 +34,38 @@ export function createProjectCommands(
     // 将桌面目录选择器与 TUI 输入统一规范化为同一个绑定键。
     const directory = await realpath(resolve(workspace, path));
     if (!(await stat(directory)).isDirectory()) throw new Error("项目路径必须是目录。");
+    const selected = await readProject(directory);
+    await saveRecord(join(storage, hashKey(directory)), "project.json", { path: directory });
     projectPath = directory;
-    return getProject();
+    return selected;
   }
 
   async function getProject() {
     if (!projectPath) throw new Error("请先用 /project <目录路径> 选择项目。");
-    const path = projectPath;
+    return readProject(projectPath);
+  }
+
+  async function listProjects(): Promise<string[]> {
+    const entries = await readdir(storage, { withFileTypes: true }).catch((error: NodeJS.ErrnoException) => {
+      if (error.code === "ENOENT") return [];
+      throw error;
+    });
+    const projects = await Promise.all(entries.filter((entry) => entry.isDirectory() && /^[a-f0-9]{64}$/.test(entry.name))
+      .map(async (entry) => {
+        try {
+          const record = JSON.parse(await readFile(join(storage, entry.name, "project.json"), "utf8")) as { path?: unknown } | null;
+          const path = record?.path;
+          return typeof path === "string" && hashKey(path) === entry.name ? path : undefined;
+        } catch (error) {
+          // 旧版只保存绑定，同一目录重新打开一次即可补建项目记录。
+          if (error instanceof SyntaxError || (error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+          throw error;
+        }
+      }));
+    return projects.filter((path): path is string => path !== undefined).sort((a, b) => a.localeCompare(b));
+  }
+
+  async function readProject(path: string) {
     const directory = join(storage, hashKey(path));
     const files = await readdir(directory).catch((error: NodeJS.ErrnoException) => {
       if (error.code === "ENOENT") return [];
@@ -108,18 +145,10 @@ export function createProjectCommands(
       return true;
     }
 
-    await mkdir(directory, { recursive: true });
-    // 每个绑定单独保存，使用原子替换避免并发写入不同绑定时相互覆盖。
-    const temporary = join(directory, `${randomUUID()}.tmp`);
-    try {
-      await writeFile(temporary, JSON.stringify(binding) + "\n", { flag: "wx" });
-      await rename(temporary, file);
-    } finally {
-      await rm(temporary, { force: true });
-    }
+    await saveRecord(directory, `${hashKey(JSON.stringify(binding))}.json`, binding);
     console.log(`已绑定：${service} | ${instance}`);
     return true;
   }
 
-  return { handleCommand, getProject, selectProject };
+  return { handleCommand, getProject, selectProject, listProjects };
 }

@@ -11,6 +11,7 @@ let window;
 let assistant;
 let activeRuntime;
 let busy = false;
+let selectedPath;
 
 async function startAssistant() {
   try {
@@ -47,14 +48,23 @@ ipcMain.handle("probe:request", async (event, action, payload) => {
     const { project, dialogue } = runtime;
     switch (action) {
       case "status":
-        return { ready: true };
-      case "project": {
-        const result = await dialog.showOpenDialog(window, { properties: ["openDirectory"] });
-        if (result.canceled) return undefined;
-        const selection = await project.selectProject(result.filePaths[0]);
-        dialogue.clearPending();
-        // 切换项目后清空会话上下文，避免上一个项目的源码影响定位。
-        await runtime.resetConversation();
+        return { ready: true, projects: await project.listProjects() };
+      case "project:add":
+      case "project:select": {
+        let path = payload;
+        if (action === "project:add") {
+          const result = await dialog.showOpenDialog(window, { properties: ["openDirectory"] });
+          if (result.canceled) return undefined;
+          [path] = result.filePaths;
+        } else if (!(await project.listProjects()).includes(path)) {
+          throw new Error("请从已添加的项目中选择目录。");
+        }
+        const selection = await project.selectProject(path);
+        if (selectedPath !== selection.path) {
+          dialogue.clearPending();
+          await runtime.switchConversation(selection.path);
+          selectedPath = selection.path;
+        }
         return selection;
       }
       case "probes":
@@ -124,7 +134,7 @@ ipcMain.handle("probe:request", async (event, action, payload) => {
 
 app.on("window-all-closed", () => app.quit());
 app.on("before-quit", () => {
-  activeRuntime?.session.dispose();
+  activeRuntime?.dispose();
 });
 
 async function openWindow() {
@@ -135,7 +145,7 @@ async function openWindow() {
     height: 870,
     minWidth: 1040,
     minHeight: 680,
-    backgroundColor: "#f4f5ef",
+    backgroundColor: "#f6f6f6",
     autoHideMenuBar: true,
     webPreferences: { preload, contextIsolation: true, sandbox: true, nodeIntegration: false },
   });
