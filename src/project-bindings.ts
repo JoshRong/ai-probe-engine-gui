@@ -31,7 +31,7 @@ export function createProjectCommands(
   const storage = join(workspace, ".probe-projects");
 
   async function selectProject(path: string) {
-    // 将桌面目录选择器与 TUI 输入统一规范化为同一个绑定键。
+    // 将桌面目录选择器与 CLI 输入统一规范化为同一个绑定键。
     const directory = await realpath(resolve(workspace, path));
     if (!(await stat(directory)).isDirectory()) throw new Error("项目路径必须是目录。");
     const selected = await readProject(directory);

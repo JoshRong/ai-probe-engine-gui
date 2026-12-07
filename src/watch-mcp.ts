@@ -59,7 +59,7 @@ export function createWatchPublisher(endpoint: string, token?: string) {
     const initialized = await send("initialize", {
       protocolVersion: "2025-11-25",
       capabilities: {},
-      clientInfo: { name: "ai-probe-engine-tui", version: "1.0.0" },
+      clientInfo: { name: "ai-probe-engine-gui", version: "1.0.0" },
     });
     if (initialized?.protocolVersion !== "2025-11-25") throw new Error("引擎 MCP 协议版本不受支持。");
     await send("notifications/initialized", {}, true);

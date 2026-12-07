@@ -28,16 +28,28 @@ const SYSTEM_PROMPT =
   "仅在用户要求修改代码时，用搜索和读取工具定位源码，再用 edit_project_code 直接写入最小改动。仅排查或解释时不要调用写入工具。完成后简述实际改动和未验证事项。" +
   "空列表表示本次引擎运行尚未观察到探针。无法连接时说明原因，勿推断具体故障。";
 
-export async function createProbeAssistant(workspace = process.cwd(), client: "terminal" | "desktop" = "terminal") {
-  const statusUrl = process.env.PROBE_ENGINE_STATUS_URL;
+interface AssistantConfig {
+  provider?: string;
+  modelId?: string;
+  apiKey?: string;
+  statusUrl?: string;
+  mcpToken?: string;
+}
+
+export async function createProbeAssistant(
+  workspace = process.cwd(),
+  client: "terminal" | "desktop" = "terminal",
+  config: AssistantConfig = {},
+) {
+  const statusUrl = config.statusUrl || process.env.PROBE_ENGINE_STATUS_URL;
   if (!statusUrl) throw new Error("请设置 PROBE_ENGINE_STATUS_URL。");
   // 根据供应商读取对应密钥，避免把 DeepSeek 和 OpenAI 的凭据混用。
-  const provider = process.env.PI_PROVIDER?.trim() || "openai";
+  const provider = config.provider || process.env.PI_PROVIDER?.trim() || "openai";
   if (provider !== "openai" && provider !== "deepseek") {
     throw new Error("PI_PROVIDER 仅支持 openai 或 deepseek。");
   }
   const keyName = provider === "deepseek" ? "DEEPSEEK_API_KEY" : "OPENAI_API_KEY";
-  const apiKey = process.env[keyName]?.trim();
+  const apiKey = config.apiKey || process.env[keyName]?.trim();
   if (!apiKey) throw new Error(`请设置 ${keyName}。`);
 
   const token = process.env.PROBE_ENGINE_TOKEN;
@@ -47,7 +59,7 @@ export async function createProbeAssistant(workspace = process.cwd(), client: "t
   const queryProbes = createProbeStatusQuery({ statusUrl: probesUrl, token });
   const probesTool = createListProbeStatusesTool(queryProbes);
   const mcpUrl = process.env.PROBE_ENGINE_MCP_URL?.trim() || new URL("/mcp", statusUrl).href;
-  const publishWatch = createWatchPublisher(mcpUrl, process.env.PROBE_ENGINE_MCP_TOKEN);
+  const publishWatch = createWatchPublisher(mcpUrl, config.mcpToken || process.env.PROBE_ENGINE_MCP_TOKEN);
   const project = createProjectCommands(workspace, queryProbes);
   // 两个入口使用同一测点工具，按界面提供对应的确认提示。
   const confirmationHint = client === "desktop"
@@ -57,7 +69,7 @@ export async function createProbeAssistant(workspace = process.cwd(), client: "t
   const tools = [healthTool, probesTool, ...dialogue.tools];
   const modelRuntime = await ModelRuntime.create();
   const defaultModel = provider === "deepseek" ? "deepseek-flash" : "gpt-5-mini";
-  const modelId = process.env.PI_MODEL?.trim() || defaultModel;
+  const modelId = (config.modelId ?? process.env.PI_MODEL?.trim()) || defaultModel;
   const model = modelRuntime.getModel(provider, modelId);
   if (!model) throw new Error(`Pi 模型目录中找不到 ${provider}/${modelId}。`);
   await modelRuntime.setRuntimeApiKey(provider, apiKey);

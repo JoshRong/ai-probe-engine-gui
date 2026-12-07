@@ -22,6 +22,8 @@ button:disabled { opacity: .48; cursor: default; }
 :focus-visible { outline: 2px solid #606060; outline-offset: 3px; }
 .topbar {
   min-height: 64px; padding: 0 25px; background: #ffffff; color: var(--ink);
+  padding-right: max(25px, calc(100vw - env(titlebar-area-x, 0px) - env(titlebar-area-width, 100vw) + 12px));
+  -webkit-app-region: drag;
   border-bottom: 1px solid var(--line);
   display: flex; align-items: center; justify-content: space-between;
 }
@@ -42,7 +44,10 @@ button:disabled { opacity: .48; cursor: default; }
   overflow-y: auto;
   background: var(--paper);
 }
-.sidebar { border-right: 1px solid var(--line); background: #f8f8f8; }
+.sidebar { display: flex; flex-direction: column; overflow: hidden; border-right: 1px solid var(--line); background: #f8f8f8; }
+.sidebar .project { flex: 1; min-height: 0; overflow-y: auto; border-bottom: 0; }
+.sidebar-footer { padding: 10px 19px; border-top: 1px solid var(--line); }
+.settings-button { width: 100%; text-align: left; padding: 7px 8px; }
 .inspector { border-left: 1px solid var(--line); }
 .sidebar section, .inspector section { padding: 23px 19px; border-bottom: 1px solid var(--line); }
 .section-header { min-height: 32px; display: flex; align-items: center; justify-content: space-between; gap: 6px; }
@@ -80,6 +85,10 @@ button:disabled { opacity: .48; cursor: default; }
 .app-dialog::backdrop { background: #19191966; }
 .delete-dialog p { margin-top: 10px; overflow-wrap: anywhere; }
 .delete-dialog .actions { justify-content: flex-end; }
+.settings-form { display: grid; gap: 12px; margin-top: 10px; }
+.settings-form label { display: grid; gap: 5px; font-size: 13px; }
+.settings-form input, .settings-form select { width: 100%; margin: 0; border: 1px solid var(--line); border-radius: 7px; padding: 7px 9px; font: inherit; color: var(--ink); background: #fff; }
+.settings-form .actions { justify-content: flex-end; margin-top: 0; }
 .binding-list-label { margin-top: 12px; }
 .watch-row { padding: 2px 0; }
 .watch-row strong { overflow-wrap: anywhere; white-space: normal; }

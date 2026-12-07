@@ -1,10 +1,12 @@
 import { app, BrowserWindow, dialog, ipcMain } from "electron";
 import { existsSync } from "node:fs";
+import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { loadEnvFile } from "node:process";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
 import { waitForFreshWatchResults } from "./reproduction.mjs";
+import { createDesktopSettings } from "./settings.mjs";
 
 const renderer = fileURLToPath(new URL("../desktop-dist/index.html", import.meta.url));
 const rendererUrl = pathToFileURL(renderer).href;
@@ -17,6 +19,7 @@ let busy = false;
 let selectedPath;
 let selectedConversation;
 let reproduction;
+let desktopSettings;
 const watchReceiptType = "probe-watch-receipt";
 const codeEditType = "probe-code-edits";
 
@@ -56,14 +59,29 @@ async function runConfirmedWatch(session, service, operation, execute) {
   return receipt;
 }
 
-async function startAssistant() {
+function getDesktopSettings() {
+  if (desktopSettings) return desktopSettings;
   try {
     loadEnvFile(fileURLToPath(new URL("../.env", import.meta.url)));
   } catch (error) {
     if (error?.code !== "ENOENT") throw error;
   }
+  // 项目更名后继续读取已有的模型设置和加密凭据。
+  const directory = app.getPath("userData");
+  const legacyDirectory = join(app.getPath("appData"), "ai-probe-engine-tui");
+  const useLegacySettings = !existsSync(join(directory, "model-settings.json"))
+    && existsSync(join(legacyDirectory, "model-settings.json"));
+  desktopSettings = createDesktopSettings(useLegacySettings ? legacyDirectory : directory);
+  return desktopSettings;
+}
+
+async function buildAssistant(config) {
   const { createProbeAssistant } = await import("../src/assistant.ts");
-  const runtime = await createProbeAssistant(workspace, "desktop");
+  return createProbeAssistant(workspace, "desktop", config);
+}
+
+async function startAssistant() {
+  const runtime = await buildAssistant(await getDesktopSettings().current());
   activeRuntime = runtime;
   return runtime;
 }
@@ -170,6 +188,30 @@ ipcMain.handle("probe:request", async (event, action, payload) => {
   if (busy) throw new Error("当前操作尚未完成。");
   busy = true;
   try {
+    if (action === "settings:get") {
+      if (payload !== undefined && payload !== "openai" && payload !== "deepseek") throw new Error("未知的模型厂商。");
+      return await getDesktopSettings().describe(payload);
+    }
+    if (action === "settings:save") {
+      const store = getDesktopSettings();
+      const { settings, config } = await store.prepare(payload);
+      const next = await buildAssistant(config);
+      try {
+        if (selectedPath && selectedConversation) {
+          await next.project.selectProject(selectedPath);
+          await next.switchConversation(selectedPath, selectedConversation);
+        }
+        await store.save(settings);
+      } catch (error) {
+        next.dispose();
+        throw error;
+      }
+      stopReproduction();
+      activeRuntime?.dispose();
+      activeRuntime = next;
+      assistant = Promise.resolve(next);
+      return { projects: await next.project.listProjects() };
+    }
     const runtime = await (assistant ??= startAssistant());
     const { project, dialogue } = runtime;
     switch (action) {
@@ -356,6 +398,11 @@ async function openWindow() {
     minWidth: 1040,
     minHeight: 680,
     backgroundColor: "#f6f6f6",
+    // 将 Windows 窗口按钮覆盖到应用头部，省去重复的系统标题栏。
+    ...(process.platform === "win32" && {
+      titleBarStyle: "hidden",
+      titleBarOverlay: { color: "#ffffff", symbolColor: "#343434", height: 40 },
+    }),
     autoHideMenuBar: true,
     webPreferences: { preload, contextIsolation: true, sandbox: true, nodeIntegration: false },
   });

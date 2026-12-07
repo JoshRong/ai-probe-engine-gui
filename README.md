@@ -1,8 +1,8 @@
-# 探针引擎终端助手
+# 探针引擎 GUI
 
-终端助手使用 TypeScript 和 [Pi Coding Agent SDK](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/sdk.md) 进行多轮对话。CLI 通过 `createAgentSession` 创建内存会话，通过 `customTools` 注册健康查询工具。
+探针引擎 GUI 提供基于 Electron 和 Vue 的桌面界面，也支持命令行。项目使用 TypeScript 和 [Pi Coding Agent SDK](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/sdk.md) 进行多轮对话。CLI 通过 `createAgentSession` 创建内存会话，通过 `customTools` 注册健康查询工具。
 
-## 启动
+## 命令行启动
 
 需要 Node.js 22.19 或更新版本。在项目根目录的 `.env` 中填写 API 密钥和引擎地址，然后运行以下命令。`npm start` 会自动读取 `.env` 并直接运行 TypeScript。系统环境变量优先于 `.env` 中的同名配置。
 
@@ -33,9 +33,9 @@ PI_MODEL=deepseek-flash
 
 ## 将探针绑定到项目
 
-项目以已有目录为标识。在 TUI 里输入以下命令，路径可直接粘贴，支持空格。先用「列出所有探针状态」找到需要绑定的完整服务名和实例名。
+项目以已有目录为标识。在命令行里输入以下命令，路径可直接粘贴，支持空格。先用「列出所有探针状态」找到需要绑定的完整服务名和实例名。
 
-也可以输入 `/bind demo-app`。TUI 会实时查询引擎，只有一个匹配实例时直接绑定，有多个实例时列出可复制的绑定命令。
+也可以输入 `/bind demo-app`。客户端会实时查询引擎，只有一个匹配实例时直接绑定，有多个实例时列出可复制的绑定命令。
 
 ```text
 /project I:\java-workspace\my-app
@@ -45,11 +45,11 @@ PI_MODEL=deepseek-flash
 /unbind demo-app | demo-instance-1
 ```
 
-绑定保存在 TUI 根目录的 `.probe-projects/`。重启后重新用 `/project` 选择目录即可查看原有绑定。绑定使用引擎报告的完整服务名和实例名，实例名变化时需要更新绑定。
+绑定保存在 项目根目录的 `.probe-projects/`。重启后重新用 `/project` 选择目录即可查看原有绑定。绑定使用引擎报告的完整服务名和实例名，实例名变化时需要更新绑定。
 
 ## 动态发布测点
 
-在引擎启动环境中设置 `PROBE_MCP_TOKEN`，在 TUI 的 `.env` 中用 `PROBE_ENGINE_MCP_TOKEN` 填写同一个令牌。可选的 `PROBE_ENGINE_MCP_URL` 默认为引擎同源的 `/mcp`。
+在引擎启动环境中设置 `PROBE_MCP_TOKEN`，在 项目根目录的 `.env` 中用 `PROBE_ENGINE_MCP_TOKEN` 填写同一个令牌。可选的 `PROBE_ENGINE_MCP_URL` 默认为引擎同源的 `/mcp`。
 
 选择项目并绑定探针后，直接描述想观察的业务行为和变量。例如：
 
@@ -66,7 +66,9 @@ LLM 会读取当前项目相关的 Java 代码片段，提出类、方法、行�
 - `npm run typecheck` 检查类型。
 - `npm run build` 生成 `dist/`，然后可在项目根目录用 `node --env-file-if-exists=.env dist/cli.js` 启动。
 
-## Electron + Vue 桌面版
+## GUI 启动（Electron + Vue）
+
+左下角「设置」可选择 OpenAI 或 DeepSeek，填写模型 ID、API Key、引擎健康地址和测点 MCP 令牌。MCP 令牌须与引擎的 `PROBE_MCP_TOKEN` 一致。密钥由操作系统加密保存，设置优先于 `.env`，留空会保留已有配置。
 
 桌面版读取同一个 `.env`，复用终端版的项目绑定数据和测点 MCP。启动 Java 探针引擎后，在本项目根目录运行：
 

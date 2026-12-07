@@ -30,6 +30,16 @@ const selectedWatch = ref<WatchItem>();
 const watchResults = ref<WatchResult[]>([]);
 const watchError = ref("");
 const bindingDialog = ref<HTMLDialogElement>();
+const settingsDialog = ref<HTMLDialogElement>();
+type Provider = "openai" | "deepseek";
+type SettingsView = { provider: Provider; modelId?: string; statusUrl?: string; hasApiKey: boolean; hasMcpToken: boolean };
+const settingsProvider = ref<Provider>("openai");
+const settingsModel = ref("");
+const settingsKey = ref("");
+const settingsEngine = ref("");
+const hasStoredKey = ref(false);
+const settingsMcpToken = ref("");
+const hasStoredMcpToken = ref(false);
 const deleteDialog = ref<HTMLDialogElement>();
 const watchToDelete = ref<WatchItem>();
 const serviceQuery = ref("");
@@ -197,6 +207,53 @@ function openBindingDialog() {
   void refreshProbes();
 }
 
+function updateSettingsForm(settings: SettingsView) {
+  settingsProvider.value = settings.provider;
+  settingsModel.value = settings.modelId ?? "";
+  settingsEngine.value = settings.statusUrl ?? "";
+  hasStoredKey.value = settings.hasApiKey;
+  hasStoredMcpToken.value = settings.hasMcpToken;
+}
+
+function openSettings() {
+  return run("正在读取设置", async () => {
+    settingsKey.value = "";
+    settingsMcpToken.value = "";
+    settingsDialog.value?.showModal();
+    updateSettingsForm(await api.request<SettingsView>("settings:get"));
+  });
+}
+
+function changeSettingsProvider(event: Event) {
+  const provider = (event.target as HTMLSelectElement).value as Provider;
+  return run("正在读取厂商配置", async () => {
+    const engine = settingsEngine.value;
+    settingsKey.value = "";
+    updateSettingsForm(await api.request<SettingsView>("settings:get", provider));
+    settingsEngine.value = engine;
+  });
+}
+
+async function saveSettings() {
+  let saved = false;
+  await run("正在保存设置", async () => {
+    const result = await api.request<{ projects: string[] }>("settings:save", {
+      provider: settingsProvider.value, modelId: settingsModel.value,
+      apiKey: settingsKey.value, statusUrl: settingsEngine.value, mcpToken: settingsMcpToken.value,
+    });
+    projects.value = result.projects;
+    ready.value = true;
+    proposals.value = [];
+    settingsKey.value = "";
+    settingsDialog.value?.close();
+    saved = true;
+  });
+  if (saved) {
+    await refreshProbes();
+    if (project.value) await reloadWatches();
+  }
+}
+
 function toggleBinding(probe: Binding) {
   return run("正在更新绑定", async () => {
     const bound = isBound(probe);
@@ -344,6 +401,9 @@ onUnmounted(() => {
           </li>
         </ul>
       </section>
+      <footer class="sidebar-footer">
+        <button class="plain settings-button" :disabled="!!busy" aria-haspopup="dialog" @click="openSettings">设置</button>
+      </footer>
     </aside>
 
     <section class="conversation" aria-label="对话">
@@ -490,6 +550,45 @@ onUnmounted(() => {
       </section>
     </aside>
   </main>
+  <dialog ref="settingsDialog" class="app-dialog settings-dialog" aria-labelledby="settings-title"
+    @cancel="busy && $event.preventDefault()" @close="settingsKey = ''; settingsMcpToken = ''">
+    <div class="section-header">
+      <h2 id="settings-title">设置</h2>
+      <button class="plain" :disabled="!!busy" @click="settingsDialog?.close()">关闭</button>
+    </div>
+    <form class="settings-form" @submit.prevent="saveSettings">
+      <label>
+        模型厂商
+        <select :value="settingsProvider" :disabled="!!busy" @change="changeSettingsProvider">
+          <option value="openai">OpenAI</option>
+          <option value="deepseek">DeepSeek</option>
+        </select>
+      </label>
+      <label>
+        模型 ID
+        <input v-model="settingsModel" :disabled="!!busy" :placeholder="settingsProvider === 'deepseek' ? 'deepseek-flash' : 'gpt-5-mini'" />
+      </label>
+      <label>
+        API Key
+        <input v-model="settingsKey" :disabled="!!busy" type="password" autocomplete="new-password"
+          :placeholder="hasStoredKey ? '已配置，留空保留' : '输入所选厂商的 API Key'" />
+      </label>
+      <label>
+        探针引擎健康地址
+        <input v-model="settingsEngine" :disabled="!!busy" type="url" placeholder="http://127.0.0.1:8080/" />
+      </label>
+      <label>
+        测点 MCP 令牌
+        <input v-model="settingsMcpToken" :disabled="!!busy" type="password" autocomplete="new-password"
+          :placeholder="hasStoredMcpToken ? '已配置，留空保留' : '与引擎的 PROBE_MCP_TOKEN 相同'" />
+      </label>
+      <p v-if="error" class="empty-small" role="alert">{{ error }}</p>
+      <div class="actions">
+        <button class="outline" :disabled="!!busy" type="button" @click="settingsDialog?.close()">取消</button>
+        <button class="primary" :disabled="!!busy" type="submit">保存</button>
+      </div>
+    </form>
+  </dialog>
   <dialog ref="deleteDialog" class="app-dialog delete-dialog" aria-labelledby="delete-title"
     aria-describedby="delete-description" @cancel="busy && $event.preventDefault()" @close="watchToDelete = undefined">
     <h2 id="delete-title">删除测点</h2>

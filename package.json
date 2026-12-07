@@ -1,7 +1,7 @@
 {
-  "name": "ai-probe-engine-tui",
+  "name": "ai-probe-engine-gui",
   "version": "1.0.0",
-  "description": "基于 Pi Agent 的探针引擎终端客户端",
+  "description": "基于 Pi Agent 的探针引擎图形客户端",
   "private": true,
   "type": "module",
   "main": "desktop/main.mjs",
@@ -29,5 +29,5 @@
   },
   "keywords": [],
   "author": "",
-  "license": "ISC"
+  "license": "Apache-2.0"
 }
