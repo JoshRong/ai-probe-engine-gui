@@ -32,13 +32,14 @@ const watchError = ref("");
 const bindingDialog = ref<HTMLDialogElement>();
 const settingsDialog = ref<HTMLDialogElement>();
 type Provider = "openai" | "deepseek";
-type SettingsView = { provider: Provider; modelId?: string; statusUrl?: string; hasApiKey: boolean; hasMcpToken: boolean };
+type SettingsView = { provider: Provider; modelId?: string; statusUrl?: string; hasApiKey: boolean; hasMcpToken: boolean; mcpServers?: object };
 const settingsProvider = ref<Provider>("openai");
 const settingsModel = ref("");
 const settingsKey = ref("");
 const settingsEngine = ref("");
 const hasStoredKey = ref(false);
 const settingsMcpToken = ref("");
+const settingsMcpServers = ref("");
 const hasStoredMcpToken = ref(false);
 const deleteDialog = ref<HTMLDialogElement>();
 const watchToDelete = ref<WatchItem>();
@@ -220,7 +221,9 @@ function openSettings() {
     settingsKey.value = "";
     settingsMcpToken.value = "";
     settingsDialog.value?.showModal();
-    updateSettingsForm(await api.request<SettingsView>("settings:get"));
+    const settings = await api.request<SettingsView>("settings:get");
+    updateSettingsForm(settings);
+    settingsMcpServers.value = JSON.stringify(settings.mcpServers ?? {}, null, 2);
   });
 }
 
@@ -240,6 +243,7 @@ async function saveSettings() {
     const result = await api.request<{ projects: string[] }>("settings:save", {
       provider: settingsProvider.value, modelId: settingsModel.value,
       apiKey: settingsKey.value, statusUrl: settingsEngine.value, mcpToken: settingsMcpToken.value,
+      mcpServersJson: settingsMcpServers.value,
     });
     projects.value = result.projects;
     ready.value = true;
@@ -581,6 +585,12 @@ onUnmounted(() => {
         测点 MCP 令牌
         <input v-model="settingsMcpToken" :disabled="!!busy" type="password" autocomplete="new-password"
           :placeholder="hasStoredMcpToken ? '已配置，留空保留' : '与引擎的 PROBE_MCP_TOKEN 相同'" />
+      </label>
+      <label>
+        MCP Server 配置
+        <textarea v-model="settingsMcpServers" :disabled="!!busy" rows="6" spellcheck="false"
+          placeholder='{"docs":{"url":"http://127.0.0.1:3000/mcp"}}'></textarea>
+        <small>按服务名称填写 JSON。HTTP 使用 url，stdio 使用 command 和 args。留空可清除配置。</small>
       </label>
       <p v-if="error" class="empty-small" role="alert">{{ error }}</p>
       <div class="actions">

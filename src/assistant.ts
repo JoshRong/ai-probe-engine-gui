@@ -11,6 +11,7 @@ import { createListProbeStatusesTool, createProbeEngineStatusTool, createProbeSt
 import { createProjectCommands } from "./project-bindings.ts";
 import { createWatchPublisher } from "./watch-mcp.ts";
 import { createWatchDialogue } from "./watch-dialogue.ts";
+import { discoverMcpTools, type McpServers } from "./configured-mcp.ts";
 
 const SYSTEM_PROMPT =
   "你是探针引擎助手。用户询问当前健康状态时，调用健康查询工具获取实时数据。" +
@@ -34,6 +35,7 @@ interface AssistantConfig {
   apiKey?: string;
   statusUrl?: string;
   mcpToken?: string;
+  mcpServers?: McpServers;
 }
 
 export async function createProbeAssistant(
@@ -66,13 +68,14 @@ export async function createProbeAssistant(
     ? "请用户核对后点击这条回复下方的确认或取消按钮。"
     : "请用户核对后回复「确认发布」或「取消发布」。";
   const dialogue = createWatchDialogue(project.getProject, publishWatch, confirmationHint, statusUrl, token, client === "desktop");
-  const tools = [healthTool, probesTool, ...dialogue.tools];
   const modelRuntime = await ModelRuntime.create();
   const defaultModel = provider === "deepseek" ? "deepseek-flash" : "gpt-5-mini";
   const modelId = (config.modelId ?? process.env.PI_MODEL?.trim()) || defaultModel;
   const model = modelRuntime.getModel(provider, modelId);
   if (!model) throw new Error(`Pi 模型目录中找不到 ${provider}/${modelId}。`);
   await modelRuntime.setRuntimeApiKey(provider, apiKey);
+  const mcp = await discoverMcpTools(config.mcpServers ?? {});
+  const tools = [healthTool, probesTool, ...dialogue.tools, ...mcp.tools];
 
   // 由应用提供会话资源，避免加载工作目录或用户目录中的扩展和提示文件。
   const extensions = { extensions: [], errors: [], runtime: createExtensionRuntime() };
@@ -101,7 +104,10 @@ export async function createProbeAssistant(
     customTools: tools,
   });
 
-  let { session } = await createConversation();
+  let { session } = await createConversation().catch(async (error: unknown) => {
+    await mcp.dispose();
+    throw error;
+  });
   const conversations = new Map<string | undefined, typeof session>([[undefined, session]]);
   return {
     get session() { return session; },
@@ -142,6 +148,7 @@ export async function createProbeAssistant(
     },
     dispose() {
       for (const conversation of conversations.values()) conversation.dispose();
+      void mcp.dispose();
     },
   };
 }

@@ -70,6 +70,17 @@ LLM 会读取当前项目相关的 Java 代码片段，提出类、方法、行�
 
 左下角「设置」可选择 OpenAI 或 DeepSeek，填写模型 ID、API Key、引擎健康地址和测点 MCP 令牌。MCP 令牌须与引擎的 `PROBE_MCP_TOKEN` 一致。密钥由操作系统加密保存，设置优先于 `.env`，留空会保留已有配置。
 
+在「MCP Server 配置」中按服务名称填写 JSON，可同时配置多个服务。远程服务使用 Streamable HTTP 地址，本地服务使用 stdio 命令。示例中的地址和脚本路径需替换为实际值。
+
+```json
+{
+  "docs": { "url": "http://127.0.0.1:3000/mcp" },
+  "local": { "command": "node", "args": ["I:/mcp/local-server.mjs"] }
+}
+```
+
+桌面版保存设置或启动时会连接服务，使用 `tools/list` 把发现的工具注册到助手。连接或发现失败时会显示对应的服务名称，保存失败会保留原配置。清空输入框并保存即可移除这些连接。stdio 会运行配置中的本地命令，请填写可信的程序。
+
 桌面版读取同一个 `.env`，复用终端版的项目绑定数据和测点 MCP。启动 Java 探针引擎后，在本项目根目录运行：
 
 ```powershell
