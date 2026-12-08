@@ -11,6 +11,8 @@ export type WatchRule = WatchTarget & (
 );
 
 export type WatchRemoval = { service: string; id?: string };
+export type MethodLogRule = WatchTarget & { condition?: string; descriptor?: string };
+export type WatchFunction = Omit<WatchTarget, "id"> & { alias: string };
 
 export function createWatchPublisher(endpoint: string, token?: string) {
   const url = new URL(endpoint);
@@ -18,7 +20,7 @@ export function createWatchPublisher(endpoint: string, token?: string) {
     throw new Error("PROBE_ENGINE_MCP_URL 必须是无内嵌凭据的 HTTP(S) 地址。");
   }
 
-  return async (watch: WatchRule | WatchRemoval): Promise<string> => {
+  return async (watch: WatchRule | WatchRemoval | MethodLogRule | WatchFunction): Promise<string> => {
     if (!token?.trim()) throw new Error("请在 .env 设置 PROBE_ENGINE_MCP_TOKEN。");
     const signal = AbortSignal.timeout(10_000);
     let id = 0;
@@ -63,8 +65,13 @@ export function createWatchPublisher(endpoint: string, token?: string) {
     });
     if (initialized?.protocolVersion !== "2025-11-25") throw new Error("引擎 MCP 协议版本不受支持。");
     await send("notifications/initialized", {}, true);
-    const name = "argument" in watch ? "set_argument_watch" : "line" in watch
-      ? "set_line_watch" : watch.id ? "delete_watch" : "clear_watches";
+    // 函数注册与方法日志复用现有鉴权和握手，普通测点仍使用各自的工具。
+    let name;
+    if ("alias" in watch) name = "register_watch_function";
+    else if ("argument" in watch) name = "set_argument_watch";
+    else if ("line" in watch) name = "set_line_watch";
+    else if ("class" in watch) name = "set_method_log_watch";
+    else name = watch.id ? "delete_watch" : "clear_watches";
     const result = await send("tools/call", { name, arguments: watch });
     const message = result?.content?.find((item) => item.type === "text")?.text;
     if (result?.isError || !message) throw new Error(message || "引擎未返回测点发布结果。");

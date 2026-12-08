@@ -8,13 +8,23 @@ interface PublishProposal {
   service: string; id: string; class: string; method: string; path: string;
   line?: number; variable?: string; argument?: number; field?: string;
 }
-type Proposal = { key: string } & (PublishProposal | { service: string; id?: string; operation: "delete" | "clear" });
+type Proposal = { key: string } & (
+  PublishProposal | { service: string; id?: string; operation: "delete" | "clear" } |
+  { service: string; class: string; method: string } & (
+    { operation: "method-log"; id: string; descriptor?: string; condition?: string } |
+    { operation: "register-function"; alias: string }
+  )
+);
 type CodeEdit = { path: string; lines: string[]; added: number; removed: number };
 type ReproductionUpdate = { state: "waiting" | "analyzing" | "done" | "stopped" | "error"; message?: string };
 type Message = { role: "user" | "assistant" | "notice"; body: string; edits?: CodeEdit[] };
 interface Conversation { file: string; title: string }
-type WatchItem = Omit<PublishProposal, "path"> & { enabled: boolean };
+type WatchItem = Omit<PublishProposal, "path"> & {
+  enabled: boolean; kind?: string;
+};
 interface WatchResult { timestamp: number; value: string }
+interface RuleCall { watchId: string; timestamp: number }
+interface RuleLog { timestamp: number; text: string }
 type ProjectView = Project & { messages: Message[]; conversations: Conversation[]; active: string };
 const api = (window as Window & { probeDesktop: {
   request<T>(action: string, payload?: unknown): Promise<T>;
@@ -28,11 +38,25 @@ const probes = ref<Probe[]>([]);
 const watches = ref<WatchItem[]>([]);
 const selectedWatch = ref<WatchItem>();
 const watchResults = ref<WatchResult[]>([]);
+const ruleCalls = ref<RuleCall[]>([]);
+const selectedCall = ref<RuleCall>();
+const ruleLogs = ref<RuleLog[]>([]);
+const ruleLogError = ref("");
+const logTime = new Intl.DateTimeFormat(undefined, {
+  year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit",
+  second: "2-digit", fractionalSecondDigits: 3,
+});
+// 保留多行正文，并沿用引擎对同毫秒日志的排序。
+const ruleLogText = computed(() => ruleLogs.value.map(({ timestamp, text }) =>
+  `${logTime.format(timestamp)}  ${text}`).join("\n"));
 const watchError = ref("");
 const bindingDialog = ref<HTMLDialogElement>();
 const settingsDialog = ref<HTMLDialogElement>();
 type Provider = "openai" | "deepseek";
-type SettingsView = { provider: Provider; modelId?: string; statusUrl?: string; hasApiKey: boolean; hasMcpToken: boolean; mcpServers?: object };
+type SettingsView = {
+  provider: Provider; modelId?: string; statusUrl?: string; hasApiKey: boolean; hasMcpToken: boolean;
+  unreadableApiKey: boolean; unreadableMcpToken: boolean; mcpServers?: object;
+};
 const settingsProvider = ref<Provider>("openai");
 const settingsModel = ref("");
 const settingsKey = ref("");
@@ -41,6 +65,8 @@ const hasStoredKey = ref(false);
 const settingsMcpToken = ref("");
 const settingsMcpServers = ref("");
 const hasStoredMcpToken = ref(false);
+const unreadableApiKey = ref(false);
+const unreadableMcpToken = ref(false);
 const deleteDialog = ref<HTMLDialogElement>();
 const watchToDelete = ref<WatchItem>();
 const serviceQuery = ref("");
@@ -56,6 +82,63 @@ const reproductionState = ref<ReproductionUpdate["state"]>();
 const busy = computed(() => requestBusy.value || (reproductionState.value === "analyzing" ? "正在分析复现结果" : ""));
 const ready = ref(false);
 const workspace = ref<HTMLElement>();
+type Side = "left" | "right";
+const panelMinimum = { left: 215, right: 258 };
+const panelPreference = ref({ left: 240, right: 310 });
+const availableWidth = ref(1040);
+const splitterWidth = 8;
+const chatMinimum = 360;
+const availableForPanels = computed(() => availableWidth.value - chatMinimum - splitterWidth * 2);
+const panelWidths = computed(() => {
+  const left = Math.max(panelMinimum.left, Math.min(panelPreference.value.left, availableForPanels.value - panelMinimum.right));
+  const right = Math.max(panelMinimum.right, Math.min(panelPreference.value.right, availableForPanels.value - left));
+  return { left, right };
+});
+const panelStyle = computed(() => ({
+  "--left-panel": `${panelWidths.value.left}px`,
+  "--right-panel": `${panelWidths.value.right}px`,
+  "--splitter-width": `${splitterWidth}px`,
+  "--chat-minimum": `${chatMinimum}px`,
+}));
+const splitDrag = ref<{ side: Side; pointer: number; x: number; width: number }>();
+let workspaceObserver: ResizeObserver | undefined;
+
+function panelMaximum(side: Side) {
+  const other = side === "left" ? "right" : "left";
+  return Math.max(panelMinimum[side], availableForPanels.value - panelWidths.value[other]);
+}
+
+function resizePanel(side: Side, width: number) {
+  // 给另一侧和对话区留出空间，拖动只改变当前侧栏的宽度。
+  panelPreference.value = {
+    ...panelWidths.value,
+    [side]: Math.max(panelMinimum[side], Math.min(width, panelMaximum(side))),
+  };
+}
+
+function startResize(event: PointerEvent, side: Side) {
+  if (event.button !== 0 || splitDrag.value) return;
+  (event.currentTarget as HTMLElement).setPointerCapture(event.pointerId);
+  splitDrag.value = { side, pointer: event.pointerId, x: event.clientX, width: panelWidths.value[side] };
+}
+
+function moveResize(event: PointerEvent) {
+  const drag = splitDrag.value;
+  if (!drag || drag.pointer !== event.pointerId) return;
+  const delta = event.clientX - drag.x;
+  resizePanel(drag.side, drag.width + (drag.side === "left" ? delta : -delta));
+}
+
+function endResize(event: PointerEvent) {
+  if (splitDrag.value?.pointer === event.pointerId) splitDrag.value = undefined;
+}
+
+function resizeWithKey(event: KeyboardEvent, side: Side) {
+  if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+  event.preventDefault();
+  const delta = event.key === "ArrowRight" ? 16 : -16;
+  resizePanel(side, panelWidths.value[side] + (side === "left" ? delta : -delta));
+}
 const thread = ref<HTMLElement>();
 const composer = ref<HTMLFormElement>();
 const activeAssistantMessage = ref<number>();
@@ -122,6 +205,10 @@ function chooseProject(path?: string) {
 async function reloadWatches() {
   selectedWatch.value = undefined;
   watchResults.value = [];
+  ruleCalls.value = [];
+  selectedCall.value = undefined;
+  ruleLogs.value = [];
+  ruleLogError.value = "";
   watches.value = [];
   watchError.value = "";
   if (!project.value?.probes.length) return;
@@ -136,13 +223,43 @@ function readWatchResults(watch: WatchItem) {
   return run("正在查询测点结果", async () => {
     selectedWatch.value = watch;
     watchResults.value = [];
+    ruleCalls.value = [];
+    selectedCall.value = undefined;
+    ruleLogs.value = [];
+    ruleLogError.value = "";
     watchError.value = "";
     try {
-      watchResults.value = await api.request<WatchResult[]>("watch:results", { service: watch.service, id: watch.id });
+      const target = { service: watch.service, id: watch.id };
+      if (watch.kind === "methodLogs") {
+        ruleCalls.value = await api.request<RuleCall[]>("watch:rule-calls", target);
+        const latest = ruleCalls.value[0];
+        if (latest) await loadRuleLogs(watch, latest);
+      } else {
+        watchResults.value = await api.request<WatchResult[]>("watch:results", target);
+      }
     } catch (failure) {
       watchError.value = errorMessage(failure);
     }
   });
+}
+
+function readRuleLogs(call: RuleCall) {
+  const watch = selectedWatch.value;
+  if (watch?.kind !== "methodLogs") return;
+  return run("正在查询调用日志", () => loadRuleLogs(watch, call));
+}
+
+async function loadRuleLogs(watch: WatchItem, call: RuleCall) {
+  selectedCall.value = call;
+  ruleLogs.value = [];
+  ruleLogError.value = "";
+  try {
+    ruleLogs.value = await api.request<RuleLog[]>("watch:rule-logs", {
+      service: watch.service, id: watch.id, watchId: call.watchId,
+    });
+  } catch (failure) {
+    ruleLogError.value = errorMessage(failure);
+  }
 }
 
 function askDeleteWatch(watch: WatchItem) {
@@ -214,6 +331,8 @@ function updateSettingsForm(settings: SettingsView) {
   settingsEngine.value = settings.statusUrl ?? "";
   hasStoredKey.value = settings.hasApiKey;
   hasStoredMcpToken.value = settings.hasMcpToken;
+  unreadableApiKey.value = settings.unreadableApiKey;
+  unreadableMcpToken.value = settings.unreadableMcpToken;
 }
 
 function openSettings() {
@@ -339,6 +458,12 @@ function cancelReproduction() {
 let unsubscribe: (() => void) | undefined;
 let unsubscribeReproduction: (() => void) | undefined;
 onMounted(async () => {
+  const panel = workspace.value;
+  if (panel) {
+    availableWidth.value = panel.clientWidth;
+    workspaceObserver = new ResizeObserver(() => { availableWidth.value = panel.clientWidth; });
+    workspaceObserver.observe(panel);
+  }
   unsubscribeReproduction = api.onReproduction(({ state, message }) => {
     const wasAnalyzing = reproductionState.value === "analyzing";
     reproductionState.value = state;
@@ -367,6 +492,7 @@ onMounted(async () => {
   if (ready.value) await refreshProbes();
 });
 onUnmounted(() => {
+  workspaceObserver?.disconnect();
   unsubscribe?.();
   unsubscribeReproduction?.();
 });
@@ -378,8 +504,8 @@ onUnmounted(() => {
     <div class="runtime" role="status"><span :class="['dot', { live: ready }]"></span>{{ busy || (ready ? '助手就绪' : '助手未就绪') }}</div>
   </header>
   <p v-if="error" class="error" role="alert">{{ error }}</p>
-  <main ref="workspace" class="workspace">
-    <aside class="sidebar" aria-label="项目与探针">
+  <main ref="workspace" class="workspace" :class="{ resizing: splitDrag }" :style="panelStyle">
+    <aside id="project-sidebar" class="sidebar" aria-label="项目与探针">
       <section class="project">
         <div class="section-header">
           <h2>项目</h2>
@@ -409,6 +535,11 @@ onUnmounted(() => {
         <button class="plain settings-button" :disabled="!!busy" aria-haspopup="dialog" @click="openSettings">设置</button>
       </footer>
     </aside>
+    <div class="panel-splitter" role="separator" tabindex="0" aria-orientation="vertical"
+      aria-label="调整左侧项目栏宽度" aria-controls="project-sidebar"
+      :aria-valuemin="panelMinimum.left" :aria-valuemax="panelMaximum('left')" :aria-valuenow="panelWidths.left"
+      @pointerdown="startResize($event, 'left')" @pointermove="moveResize"
+      @lostpointercapture="endResize" @keydown="resizeWithKey($event, 'left')"></div>
 
     <section class="conversation" aria-label="对话">
       <div class="conversation-heading">
@@ -435,7 +566,16 @@ onUnmounted(() => {
           </div>
           <template v-if="index === proposalMessageIndex">
           <div v-for="proposal in proposals" :key="proposal.key" class="message-actions" aria-label="方案确认">
-            <dl v-if="'operation' in proposal">
+            <dl v-if="'operation' in proposal && proposal.operation === 'method-log'">
+              <dt>服务 / 日志规则</dt><dd>{{ proposal.service }} / {{ proposal.id }}</dd>
+              <dt>类与方法</dt><dd>{{ proposal.class }}#{{ proposal.method }}{{ proposal.descriptor }}</dd>
+              <dt>入口条件</dt><dd>{{ proposal.condition || '每次调用' }}</dd>
+            </dl>
+            <dl v-else-if="'operation' in proposal && proposal.operation === 'register-function'">
+              <dt>服务 / 函数别名</dt><dd>{{ proposal.service }} / {{ proposal.alias }}</dd>
+              <dt>类与方法</dt><dd>{{ proposal.class }}#{{ proposal.method }}()</dd>
+            </dl>
+            <dl v-else-if="'operation' in proposal">
               <dt>服务</dt><dd>{{ proposal.service }}</dd>
               <dt>操作</dt><dd>{{ proposal.operation === 'clear' ? '清空该服务的全部测点' : '删除测点 ' + proposal.id }}</dd>
             </dl>
@@ -448,7 +588,8 @@ onUnmounted(() => {
             <p class="muted">同名服务的实例共享此规则。</p>
             <div class="actions">
               <button class="primary" :disabled="!!busy" @click="decide(proposal, true)">
-                {{ 'operation' in proposal ? (proposal.operation === 'clear' ? '确认清空' : '确认删除') : '确认发布' }}
+                {{ 'operation' in proposal && proposal.operation === 'clear' ? '确认清空'
+                  : 'operation' in proposal && proposal.operation === 'delete' ? '确认删除' : '确认发布' }}
               </button>
               <button class="outline" :disabled="!!busy" @click="decide(proposal, false)">{{ 'operation' in proposal ? '取消' : '取消发布' }}</button>
             </div>
@@ -469,7 +610,12 @@ onUnmounted(() => {
       </form>
     </section>
 
-    <aside class="inspector" aria-label="项目探针与测点">
+    <div class="panel-splitter" role="separator" tabindex="0" aria-orientation="vertical"
+      aria-label="调整右侧测点栏宽度" aria-controls="probe-inspector"
+      :aria-valuemin="panelMinimum.right" :aria-valuemax="panelMaximum('right')" :aria-valuenow="panelWidths.right"
+      @pointerdown="startResize($event, 'right')" @pointermove="moveResize"
+      @lostpointercapture="endResize" @keydown="resizeWithKey($event, 'right')"></div>
+    <aside id="probe-inspector" class="inspector" aria-label="项目探针与测点">
       <section class="probe-section">
         <div class="section-header">
           <h2>项目探针</h2>
@@ -536,20 +682,39 @@ onUnmounted(() => {
             </button>
             <small :title="watch.service + ' · ' + watch.class + '#' + watch.method">
               {{ watch.service }} · {{ watch.method }}{{ watch.line ? ':' + watch.line : '' }}
+              <template v-if="watch.kind === 'methodLogs'"> · 方法日志</template>
             </small>
             <button class="plain bind" :aria-label="'删除测点 ' + watch.id" :disabled="!!busy" @click="askDeleteWatch(watch)">删除</button>
           </li>
         </ul>
-        <template v-if="selectedWatch && !watchError">
+        <template v-if="selectedWatch">
           <div class="section-header watch-results-title">
-            <h3>采集结果</h3>
+            <h3>{{ selectedWatch.kind === 'methodLogs' ? '方法调用结果' : '采集结果' }}</h3>
             <button class="plain" :disabled="!!busy" @click="readWatchResults(selectedWatch)">刷新结果</button>
           </div>
-          <p v-if="!watchResults.length && !busy" class="empty-small">此测点在已绑定实例上暂无采集结果。</p>
-          <details v-for="(result, index) in watchResults" :key="index" class="watch-result">
-            <summary>{{ new Date(result.timestamp).toLocaleString() }}</summary>
-            <pre>{{ result.value }}</pre>
-          </details>
+          <template v-if="!watchError && selectedWatch.kind === 'methodLogs'">
+            <p v-if="!ruleCalls.length && !busy" class="empty-small">此规则在已绑定实例上暂无方法调用日志。</p>
+            <ul v-if="ruleCalls.length" class="probes">
+              <li v-for="call in ruleCalls" :key="call.watchId">
+                <button class="project-row watch-row" :disabled="!!busy"
+                  :aria-pressed="selectedCall?.watchId === call.watchId" @click="readRuleLogs(call)">
+                  <strong>{{ logTime.format(call.timestamp) }}</strong>
+                </button>
+              </li>
+            </ul>
+            <p v-if="ruleLogError" class="empty-small" role="alert">{{ ruleLogError }}</p>
+            <template v-else-if="selectedCall">
+              <pre v-if="ruleLogs.length" class="rule-log-text">{{ ruleLogText }}</pre>
+              <p v-else-if="!busy" class="empty-small">此调用的日志已超出引擎保留范围。</p>
+            </template>
+          </template>
+          <template v-else-if="!watchError">
+            <p v-if="!watchResults.length && !busy" class="empty-small">此测点在已绑定实例上暂无采集结果。</p>
+            <details v-for="(result, index) in watchResults" :key="index" class="watch-result">
+              <summary>{{ new Date(result.timestamp).toLocaleString() }}</summary>
+              <pre>{{ result.value }}</pre>
+            </details>
+          </template>
         </template>
       </section>
     </aside>
@@ -576,6 +741,9 @@ onUnmounted(() => {
         API Key
         <input v-model="settingsKey" :disabled="!!busy" type="password" autocomplete="new-password"
           :placeholder="hasStoredKey ? '已配置，留空保留' : '输入所选厂商的 API Key'" />
+        <small v-if="unreadableApiKey">{{ hasStoredKey
+          ? '旧 API Key 无法解密，当前使用环境配置。可输入新值替换旧凭据。'
+          : '旧 API Key 无法解密，请重新输入。' }}</small>
       </label>
       <label>
         探针引擎健康地址
@@ -585,6 +753,9 @@ onUnmounted(() => {
         测点 MCP 令牌
         <input v-model="settingsMcpToken" :disabled="!!busy" type="password" autocomplete="new-password"
           :placeholder="hasStoredMcpToken ? '已配置，留空保留' : '与引擎的 PROBE_MCP_TOKEN 相同'" />
+        <small v-if="unreadableMcpToken">{{ hasStoredMcpToken
+          ? '旧令牌无法解密，当前使用环境配置。可输入新值替换旧凭据。'
+          : '旧令牌无法解密，需重新输入才能发布测点和日志规则。' }}</small>
       </label>
       <label>
         MCP Server 配置

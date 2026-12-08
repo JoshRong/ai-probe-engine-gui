@@ -87,7 +87,7 @@ async function startAssistant() {
 }
 
 function engineRequest(runtime, path, notFoundMessage, signal) {
-  // 固定使用配置中的引擎来源，界面只能传入编码后的 Trace ID。
+  // 固定使用配置中的引擎来源，查询参数由主进程编码。
   return fetch(new URL(path, runtime.statusUrl), {
     signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(10_000)]) : AbortSignal.timeout(10_000),
     redirect: "error",
@@ -212,7 +212,11 @@ ipcMain.handle("probe:request", async (event, action, payload) => {
       assistant = Promise.resolve(next);
       return { projects: await next.project.listProjects() };
     }
-    const runtime = await (assistant ??= startAssistant());
+    // 初始化失败后允许后续请求重试，避免反复使用已拒绝的 Promise。
+    const runtime = await (assistant ??= startAssistant().catch((error) => {
+      assistant = undefined;
+      throw error;
+    }));
     const { project, dialogue } = runtime;
     switch (action) {
       case "status":
@@ -279,6 +283,26 @@ ipcMain.handle("probe:request", async (event, action, payload) => {
         return (await readWatchResults(runtime, service, id)).slice(0, 20)
           .map(({ timestamp, value }) => ({ timestamp, value }));
       }
+      case "watch:rule-calls":
+      case "watch:rule-logs": {
+        const { service, id, watchId } = payload ?? {};
+        const detail = action === "watch:rule-logs";
+        if (![service, id].every((value) => typeof value === "string" && value.trim()) ||
+            (detail && (typeof watchId !== "string" ||
+              !/^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i.test(watchId)))) {
+          throw new Error("规则或调用标识无效。");
+        }
+        const { probes } = await project.getProject();
+        const instances = new Set(probes.filter((probe) => probe.service === service).map((probe) => probe.instance));
+        if (!instances.size) throw new Error("该服务未绑定到当前项目。");
+        const path = detail ? `/api/probes/watch-logs?${new URLSearchParams({ watchId })}`
+          : `/api/probes/watch-rule-calls?${new URLSearchParams({ service, id })}`;
+        const rows = await engineRequest(runtime, path, "引擎未提供按规则查询日志的接口（HTTP 404）。请更新并重启探针引擎。");
+        if (!Array.isArray(rows)) throw new Error("引擎返回的方法日志格式无效。");
+        // 列表和详情都只返回项目绑定的实例，详情还要核对规则 ID。
+        return rows.filter((row) => row?.service === service && instances.has(row.instance) &&
+          (!detail || row.ruleId === id));
+      }
       case "reproduction:stop":
         stopReproduction();
         return;
@@ -344,7 +368,9 @@ ipcMain.handle("probe:request", async (event, action, payload) => {
         const proposal = typeof payload === "string" ? dialogue.getPending(payload) : undefined;
         if (!proposal) throw new Error("当前没有待确认的方案。");
         const operation = proposal.operation === "clear" ? "清空全部测点"
-          : proposal.operation === "delete" ? `删除测点 ${proposal.id}` : `发布测点 ${proposal.id}`;
+          : proposal.operation === "delete" ? `删除测点 ${proposal.id}`
+            : proposal.operation === "method-log" ? `启用方法日志规则 ${proposal.id}`
+              : proposal.operation === "register-function" ? `注册条件函数 ${proposal.alias}` : `发布测点 ${proposal.id}`;
         const since = Date.now();
         const message = await runConfirmedWatch(runtime.session, proposal.service, operation, () => dialogue.publishPending(payload));
         if (!proposal.operation && dialogue.shouldWaitForReproduction(payload)) {

@@ -4,7 +4,7 @@ import { dirname, extname, isAbsolute, join, relative, resolve, sep } from "node
 import { defineTool } from "@earendil-works/pi-coding-agent";
 import { structuredPatch } from "diff";
 import type { createProjectCommands } from "./project-bindings.ts";
-import type { WatchRule, WatchRemoval } from "./watch-mcp.ts";
+import type { MethodLogRule, WatchFunction, WatchRule, WatchRemoval } from "./watch-mcp.ts";
 
 const ignored = new Set(["target", "build", "out", "dist", "desktop-dist", "node_modules", "vendor"]);
 // 只开放常见文本源码类型，隐藏目录与生成目录仍排除在外。
@@ -51,7 +51,7 @@ function textResult(value: unknown) {
 
 export function createWatchDialogue(
   getProject: ReturnType<typeof createProjectCommands>["getProject"],
-  publishWatch: (watch: WatchRule | WatchRemoval) => Promise<string>,
+  publishWatch: (watch: WatchRule | WatchRemoval | MethodLogRule | WatchFunction) => Promise<string>,
   confirmationHint: string,
   statusUrl: string,
   token?: string,
@@ -59,8 +59,9 @@ export function createWatchDialogue(
 ) {
   type Proposal = WatchRule & { path: string };
   type Removal = WatchRemoval & { operation: "delete" | "clear" };
+  type LogChange = (MethodLogRule & { operation: "method-log" }) | (WatchFunction & { operation: "register-function" });
   type Edit = { path: string; before: string; after: string; line: number };
-  type Pending = { project: string; proposal: Proposal; source: string } | { project: string; proposal: Removal };
+  type Pending = { project: string; proposal: Proposal; source: string } | { project: string; proposal: Removal | LogChange };
   const pending = new Map<string, Pending>();
   const reproductionTargets = new Set<string>();
   let automaticAnalysis = false;
@@ -70,10 +71,90 @@ export function createWatchDialogue(
     if (automaticAnalysis) throw new Error("自动复现分析仅可读取数据。");
     const proposal = item.proposal;
     // 同一服务和测点的同类方案可以更新，不同测点各自等待确认。
-    const key = JSON.stringify([proposal.service, proposal.id ?? null, "operation" in proposal ? proposal.operation : "publish"]);
+    const key = JSON.stringify([proposal.service, "alias" in proposal ? proposal.alias : proposal.id ?? null,
+      "operation" in proposal ? proposal.operation : "publish"]);
     pending.set(key, item);
   }
+
+  async function stageLogChange(proposal: LogChange) {
+    const project = await getProject();
+    if (!project.probes.some(({ service }) => service === proposal.service)) throw new Error("该服务没有绑定到当前项目。");
+    stage({ project: project.path, proposal });
+    return textResult({ proposal, message: `配置待确认。${confirmationHint}` });
+  }
+
+  const nonEmpty = { type: "string", minLength: 1 } as const;
+  const methodTarget = { service: nonEmpty, class: nonEmpty, method: nonEmpty };
   const tools = [
+    defineTool({
+      name: "propose_method_log_watch",
+      label: "准备方法日志规则",
+      description: "为绑定服务准备方法日志规则，每次一条。入口条件 condition 使用 Agent EL，例如 args[0] == 40。按源码签名从 0 开始取参，支持字段、单引号字符串、比较、布尔运算和已注册的无参函数。condition 和 JVM 方法描述符 descriptor 可省略。确认后保存并启用。",
+      parameters: {
+        type: "object", required: ["service", "id", "class", "method"], additionalProperties: false,
+        properties: { ...methodTarget, id: nonEmpty, condition: { ...nonEmpty, maxLength: 512 }, descriptor: nonEmpty },
+      },
+      async execute(_id, params) {
+        const { service, id, class: className, method, condition, descriptor } = params as MethodLogRule;
+        if (condition !== undefined) {
+          if (!condition.trim() || condition.length > 512) throw new Error("入口条件须包含 1 到 512 个字符。");
+          // 字符串中的井号属于业务数据，只拦截表达式中的 SpEL 参数写法。
+          if (condition.replace(/'(?:[^'\\]|\\['\\])*'/g, "").includes("#")) {
+            throw new Error("入口条件不支持 #id 等 SpEL 写法。请按目标方法签名使用 args[n]，例如第一个参数等于 40 写 args[0] == 40。");
+          }
+        }
+        return stageLogChange({ service, id, class: className, method, condition, descriptor, operation: "method-log" });
+      },
+    }),
+    defineTool({
+      name: "propose_watch_function",
+      label: "准备注册条件函数",
+      description: "仅在用户要求注册或更新条件函数时，为绑定服务准备一条别名映射。目标方法须公开、无参、静态，Agent 校验调用权限。确认后保存。",
+      parameters: {
+        type: "object", required: ["service", "alias", "class", "method"], additionalProperties: false,
+        properties: { ...methodTarget, alias: nonEmpty },
+      },
+      async execute(_id, params) {
+        const { service, alias, class: className, method } = params as WatchFunction;
+        return stageLogChange({ service, alias, class: className, method, operation: "register-function" });
+      },
+    }),
+    defineTool({
+      name: "get_method_call_logs",
+      label: "查询方法调用日志",
+      description: "不传 watchId 时列出当前项目已绑定实例的方法调用。传入列表返回的 watchId 读取该次调用的连续日志。offset 为从 0 开始的分页偏移。",
+      parameters: {
+        type: "object", additionalProperties: false,
+        properties: { watchId: nonEmpty, offset: { type: "integer", minimum: 0 } },
+      },
+      async execute(_id, params, signal) {
+        const { watchId, offset = 0 } = params as { watchId?: string; offset?: number };
+        if (watchId !== undefined && !/^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i.test(watchId)) {
+          throw new Error("方法调用 ID 无效。");
+        }
+        if (!Number.isSafeInteger(offset) || offset < 0) throw new Error("分页偏移无效。");
+        const { probes } = await getProject();
+        if (!probes.length) throw new Error("请先为当前项目绑定探针实例。");
+        const url = new URL(watchId ? "/api/probes/watch-logs" : "/api/probes/watch-calls", statusUrl);
+        if (watchId) url.searchParams.set("watchId", watchId);
+        const timeout = AbortSignal.timeout(10_000);
+        const response = await fetch(url, {
+          redirect: "error", signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+          headers: token ? { Authorization: `Bearer ${token}` } : undefined,
+        });
+        if (!response.ok) {
+          await response.body?.cancel();
+          throw new Error(`方法调用日志查询失败（HTTP ${response.status}）。`);
+        }
+        const rows: unknown = await response.json();
+        if (!Array.isArray(rows)) throw new Error("引擎返回的方法调用日志格式无效。");
+        // 两个接口都按项目绑定过滤，详情沿用引擎返回的时间及同毫秒接收顺序。
+        const bindings = new Set(probes.map(({ service, instance }) => JSON.stringify([service, instance])));
+        const matches = rows.filter((row) => row && bindings.has(JSON.stringify([row.service, row.instance])));
+        const page = matches.slice(offset, offset + (watchId ? 10 : 50));
+        return textResult({ total: matches.length, offset, count: page.length, results: page });
+      },
+    }),
     defineTool({
       name: "edit_project_code",
       label: "修改代码",
@@ -328,11 +409,12 @@ export function createWatchDialogue(
     cancelPending(key);
     if (!("source" in selected)) {
       const current = await getProject();
-      const { service, id } = selected.proposal;
+      const { operation, ...watch } = selected.proposal;
+      const { service } = watch;
       if (current.path !== selected.project || !current.probes.some((probe) => probe.service === service)) {
         throw new Error("项目或服务绑定已变化，请重新确认。");
       }
-      return `${service}：${await publishWatch(id ? { service, id } : { service })}`;
+      return `${service}：${await publishWatch(watch)}`;
     }
     const current = await getProject();
     const { path, ...watch } = selected.proposal;
@@ -347,8 +429,11 @@ export function createWatchDialogue(
     const next = pending.values().next().value;
     if (!next) return;
     if (!("source" in next)) {
-      const { service, id } = next.proposal;
-      console.log(`待确认：${service} · ${id ? `删除测点 ${id}` : "清空全部测点"}。同名服务的实例共享规则。回复「确认发布」或「取消发布」。`);
+      const watch = next.proposal;
+      const operation = watch.operation === "register-function" ? `注册函数 ${watch.alias} → ${watch.class}#${watch.method}`
+        : watch.operation === "method-log" ? `启用日志规则 ${watch.id} → ${watch.class}#${watch.method}${watch.descriptor ?? ""}${watch.condition ? `，条件 ${watch.condition}` : ""}`
+          : watch.id ? `删除测点 ${watch.id}` : "清空全部测点";
+      console.log(`待确认：${watch.service} · ${operation}。同名服务的实例共享规则。回复「确认发布」或「取消发布」。`);
       return;
     }
     const watch = next.proposal;

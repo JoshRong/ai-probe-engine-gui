@@ -3,6 +3,16 @@ import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { safeStorage } from "electron";
 
+function readCredential(encrypted, fallback) {
+  if (!encrypted) return { value: fallback?.trim(), unreadable: false };
+  try {
+    return { value: safeStorage.decryptString(Buffer.from(encrypted, "base64")), unreadable: false };
+  } catch {
+    // 旧凭据可能无法被当前系统账户解密。保留原密文，允许在设置中重新录入。
+    return { value: fallback?.trim(), unreadable: true };
+  }
+}
+
 function parseMcpServers(source) {
   let servers;
   try {
@@ -49,21 +59,28 @@ export function createDesktopSettings(directory) {
     const encrypted = settings.keys?.[provider];
     const envKey = provider === "deepseek" ? process.env.DEEPSEEK_API_KEY : process.env.OPENAI_API_KEY;
     const envProvider = process.env.PI_PROVIDER?.trim() || "openai";
+    const apiKey = readCredential(encrypted, envKey);
+    const mcpToken = readCredential(settings.mcpToken, process.env.PROBE_ENGINE_MCP_TOKEN);
     return {
       provider,
       modelId: (settings.provider === provider ? settings.modelId
         : provider === envProvider ? process.env.PI_MODEL?.trim() : "") || "",
       statusUrl: settings.statusUrl || process.env.PROBE_ENGINE_STATUS_URL,
-      apiKey: encrypted ? safeStorage.decryptString(Buffer.from(encrypted, "base64")) : envKey?.trim(),
-      mcpToken: settings.mcpToken ? safeStorage.decryptString(Buffer.from(settings.mcpToken, "base64"))
-        : process.env.PROBE_ENGINE_MCP_TOKEN?.trim(),
+      apiKey: apiKey.value,
+      mcpToken: mcpToken.value,
+      unreadableApiKey: apiKey.unreadable,
+      unreadableMcpToken: mcpToken.unreadable,
       mcpServers: settings.mcpServers ?? {},
     };
   }
 
   return {
     async current() {
-      return resolve(await load());
+      const config = resolve(await load());
+      if (config.unreadableApiKey && !config.apiKey) {
+        throw new Error("已保存的 API Key 无法解密，请在设置中重新输入。");
+      }
+      return config;
     },
     async describe(provider) {
       const { apiKey, mcpToken, ...settings } = resolve(await load(), provider);
@@ -94,7 +111,11 @@ export function createDesktopSettings(directory) {
         if (apiKey.trim()) settings.keys[provider] = safeStorage.encryptString(apiKey.trim()).toString("base64");
         if (mcpToken.trim()) settings.mcpToken = safeStorage.encryptString(mcpToken.trim()).toString("base64");
       }
-      return { settings, config: resolve(settings) };
+      const config = resolve(settings);
+      if (config.unreadableApiKey && !config.apiKey) {
+        throw new Error("已保存的 API Key 无法解密，请在设置中重新输入。");
+      }
+      return { settings, config };
     },
     async save(settings) {
       await mkdir(dirname(file), { recursive: true });

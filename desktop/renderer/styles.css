@@ -33,7 +33,28 @@ button:disabled { opacity: .48; cursor: default; }
 .dot { display: inline-block; width: 8px; height: 8px; flex: 0 0 8px; border-radius: 50%; background: #a3a3a3; }
 .dot.live { background: #21834d; }
 .error { padding: 9px 24px; color: #742e2e; background: #fbf2f2; border-bottom: 1px solid #edd8d8; overflow-wrap: anywhere; }
-.workspace { display: grid; grid-template-columns: minmax(215px, 240px) minmax(360px, 1fr) minmax(258px, 310px); flex: 1; min-height: 0; overflow: auto; container-type: size; }
+.workspace {
+  display: grid;
+  grid-template-columns: var(--left-panel) var(--splitter-width) minmax(var(--chat-minimum), 1fr)
+    var(--splitter-width) var(--right-panel);
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  container-type: size;
+}
+.panel-splitter {
+  position: sticky;
+  top: 0;
+  align-self: start;
+  height: 100cqh;
+  cursor: col-resize;
+  touch-action: none;
+  background: var(--line);
+  border-inline: 3px solid #f6f6f6;
+}
+.panel-splitter:hover, .panel-splitter:focus-visible, .workspace.resizing .panel-splitter { background: #777; }
+.panel-splitter:focus-visible { outline-offset: -2px; }
+.workspace.resizing { cursor: col-resize; user-select: none; }
 .sidebar, .inspector {
   /* 侧栏跟随工作区视口，超出的列表内容在侧栏内滚动。 */
   position: sticky;
@@ -96,6 +117,7 @@ button:disabled { opacity: .48; cursor: default; }
 .watch-results-title { margin-top: 12px; }
 .watch-results-title h3 { font-size: 13px; }
 .watch-result small { overflow-wrap: anywhere; }
+.rule-log-text { max-height: 320px; overflow: auto; margin-top: 8px; }
 .binding-search input { width: 100%; border: 1px solid var(--line); border-radius: 7px; padding: 7px 9px; font: inherit; color: var(--ink); background: #fff; }
 .conversation { display: grid; grid-template-rows: auto minmax(min-content, 1fr) auto; min-width: 0; }
 .conversation-heading { height: 56px; display: flex; align-items: center; justify-content: space-between; padding: 0 24px; border-bottom: 1px solid var(--line); }
