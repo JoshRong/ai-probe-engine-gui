@@ -36,10 +36,33 @@ function visibleMessages(session) {
     if (entry.type !== "message") return [];
     const { role, content } = entry.message;
     if (role !== "user" && role !== "assistant") return [];
-    const body = typeof content === "string" ? content
-      : content.filter((item) => item.type === "text").map((item) => item.text).join("\n");
+    const body = messageText(content);
     return body ? [{ role, body }] : [];
   });
+}
+
+function messageText(content) {
+  return typeof content === "string" ? content
+    : content.filter((item) => item.type === "text").map((item) => item.text).join("\n");
+}
+
+function forwardChatUpdate(sender, update) {
+  if (sender.isDestroyed()) return;
+  if (update.type === "message_end" && update.message.role === "assistant") {
+    // 用已完成的正文补齐缺失的流式片段，包括工具调用前的回复。
+    sender.send("probe:chat-update", { type: "message_end", body: messageText(update.message.content) });
+    return;
+  }
+  if (update.type !== "message_update") return;
+  const chunk = update.assistantMessageEvent;
+  // 思考事件只供实时展示，结束事件用于收起预览。
+  if (chunk.type === "text_delta") {
+    sender.send("probe:chat-update", { type: chunk.type, delta: chunk.delta });
+  } else if (chunk.type === "thinking_delta" && !chunk.partial.content[chunk.contentIndex]?.redacted) {
+    sender.send("probe:chat-update", { type: chunk.type, delta: chunk.delta });
+  } else if (chunk.type === "thinking_end") {
+    sender.send("probe:chat-update", { type: chunk.type });
+  }
 }
 
 async function recordWatchReceipt(session, content) {
@@ -149,11 +172,7 @@ function startReproduction(runtime, target, sender) {
       busy = true;
       job.emit("analyzing", "已收到新的测点结果，正在分析。");
       runtime.dialogue.setAutomaticAnalysis(true);
-      const unsubscribe = activeSession.subscribe((update) => {
-        if (!sender.isDestroyed() && update.type === "message_update" && update.assistantMessageEvent.type === "text_delta") {
-          sender.send("probe:chat-update", update.assistantMessageEvent.delta);
-        }
-      });
+      const unsubscribe = activeSession.subscribe((update) => forwardChatUpdate(sender, update));
       try {
         // 采集值仅作为数据交给模型，延续原对话并保存分析结果。
         const samples = results.map(({ service, id, results: rows }) => ({
@@ -348,12 +367,7 @@ ipcMain.handle("probe:request", async (event, action, payload) => {
         const activeSession = runtime.session;
         dialogue.clearPending();
         let failure;
-        const unsubscribe = activeSession.subscribe((update) => {
-          if (event.sender.isDestroyed()) return;
-          if (update.type === "message_update" && update.assistantMessageEvent.type === "text_delta") {
-            event.sender.send("probe:chat-update", update.assistantMessageEvent.delta);
-          }
-        });
+        const unsubscribe = activeSession.subscribe((update) => forwardChatUpdate(event.sender, update));
         const chat = { session: activeSession, sender: event.sender, stopped: false };
         activeChat = chat;
         try {

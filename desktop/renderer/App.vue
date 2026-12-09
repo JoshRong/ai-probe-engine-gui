@@ -17,7 +17,9 @@ type Proposal = { key: string } & (
 );
 type CodeEdit = { path: string; lines: string[]; added: number; removed: number };
 type ReproductionUpdate = { state: "waiting" | "analyzing" | "done" | "stopped" | "error"; message?: string };
-type Message = { role: "user" | "assistant" | "notice"; body: string; edits?: CodeEdit[] };
+type Message = { role: "user" | "assistant" | "notice"; body: string; thinking?: string; edits?: CodeEdit[] };
+type ChatUpdate = { type: "text_delta" | "thinking_delta"; delta: string }
+  | { type: "thinking_end" } | { type: "message_end"; body: string };
 interface Conversation { file: string; title: string }
 type WatchItem = Omit<PublishProposal, "path"> & {
   enabled: boolean; kind?: string;
@@ -28,7 +30,7 @@ interface RuleLog { timestamp: number; text: string }
 type ProjectView = Project & { messages: Message[]; conversations: Conversation[]; active: string };
 const api = (window as Window & { probeDesktop: {
   request<T>(action: string, payload?: unknown): Promise<T>;
-  onChatUpdate(callback: (delta: string) => void): () => void;
+  onChatUpdate(callback: (update: ChatUpdate) => void): () => void;
   onReproduction(callback: (update: ReproductionUpdate) => void): () => void;
 } }).probeDesktop;
 
@@ -144,8 +146,11 @@ function resizeWithKey(event: KeyboardEvent, side: Side) {
   resizePanel(side, panelWidths.value[side] + (side === "left" ? delta : -delta));
 }
 const thread = ref<HTMLElement>();
-const composer = ref<HTMLFormElement>();
 const activeAssistantMessage = ref<number>();
+const liveThinking = ref("");
+let startThinkingLine = true;
+let completedBodyLength = 0;
+const thinkingBlock = ref<HTMLElement>();
 const projectName = computed(() => project.value && folderName(project.value.path));
 // 以当前项目的绑定为准，探针快照只提供在线状态。
 const boundProbes = computed(() => (project.value?.probes ?? []).map((binding) => ({
@@ -406,12 +411,19 @@ function toggleBinding(probe: Binding) {
 
 function scrollThread() {
   void nextTick(() => {
-    const panel = workspace.value;
-    if (!panel || !thread.value || !composer.value) return;
-    // 三栏共用滚动容器，定位到消息末尾并给输入框留出空间。
-    const offset = thread.value.getBoundingClientRect().bottom - panel.getBoundingClientRect().bottom;
-    panel.scrollTo({ top: panel.scrollTop + offset + composer.value.offsetHeight + 20 });
+    const messages = thread.value;
+    // 只滚动消息列表，标题、输入框和两侧面板都留在各自的位置。
+    if (messages) messages.scrollTop = messages.scrollHeight;
   });
+}
+
+function finishThinking() {
+  const index = activeAssistantMessage.value;
+  // 收起实时预览，把已收到的思考内容留在当前回复下供回看。
+  if (index !== undefined && liveThinking.value) messages.value[index].thinking = liveThinking.value;
+  activeAssistantMessage.value = undefined;
+  liveThinking.value = "";
+  startThinkingLine = true;
 }
 
 function handleComposerKeydown(event: KeyboardEvent) {
@@ -443,6 +455,7 @@ function send(continueChat = false) {
     const firstPrompt = !messages.value.some((message) => message.role === "user");
     messages.value.push({ role: "user", body: input }, { role: "assistant", body: "" });
     const index = messages.value.length - 1;
+    completedBodyLength = 0;
     activeAssistantMessage.value = index;
     chatRunning.value = true;
     scrollThread();
@@ -458,12 +471,12 @@ function send(continueChat = false) {
       }
       if (proposals.value.length) proposalMessageIndex.value = index;
     } finally {
-      activeAssistantMessage.value = undefined;
+      finishThinking();
       chatRunning.value = false;
       stoppingChat.value = false;
       if (!messages.value[index].body) {
         if (proposals.value.length) messages.value[index].body = "方案已准备。";
-        else if (!messages.value[index].edits?.length) messages.value.splice(index, 1);
+        else if (!messages.value[index].thinking && !messages.value[index].edits?.length) messages.value.splice(index, 1);
       }
       scrollThread();
     }
@@ -501,19 +514,49 @@ onMounted(async () => {
     reproductionState.value = state;
     if (state === "analyzing") {
       messages.value.push({ role: "notice", body: message || "已收到新的测点结果。" }, { role: "assistant", body: "" });
+      completedBodyLength = 0;
       activeAssistantMessage.value = messages.value.length - 1;
       scrollThread();
     } else if (wasAnalyzing) {
       const index = activeAssistantMessage.value;
-      activeAssistantMessage.value = undefined;
-      if (index !== undefined && !messages.value[index]?.body) messages.value.splice(index, 1);
+      finishThinking();
+      if (index !== undefined && !messages.value[index].body && !messages.value[index].thinking) messages.value.splice(index, 1);
     }
     if (state === "error") error.value = message || "等待复现失败。";
   });
-  unsubscribe = api.onChatUpdate((delta) => {
+  unsubscribe = api.onChatUpdate((update) => {
     const index = activeAssistantMessage.value;
     if (index === undefined) return;
-    messages.value[index].body += delta;
+    const message = messages.value[index];
+    if (update.type === "text_delta") {
+      // 收到正文增量就立即更新消息框。
+      message.body += update.delta;
+      startThinkingLine = true;
+      scrollThread();
+      return;
+    }
+    // 思考预览只跟随当前回复，历史消息仍然只加载正文。
+    if (update.type === "thinking_delta") {
+      const block = thinkingBlock.value;
+      // 停在底部时跟随新内容，向上翻阅时保留当前位置。
+      const follow = !block || block.scrollHeight - block.clientHeight - block.scrollTop <= 2;
+      if (!update.delta) return;
+      // 每段思考另起一行，同一段的增量继续拼接。
+      if (startThinkingLine && liveThinking.value) liveThinking.value += "\n";
+      liveThinking.value += update.delta;
+      startThinkingLine = false;
+      if (follow) void nextTick(() => {
+        const current = thinkingBlock.value;
+        if (current) current.scrollTop = current.scrollHeight;
+      });
+    } else {
+      startThinkingLine = true;
+      if (update.type === "message_end") {
+        // 仅校准本段正文，保留同一轮中工具调用前已完成的回复。
+        if (update.body) message.body = message.body.slice(0, completedBodyLength) + update.body;
+        completedBodyLength = message.body.length;
+      }
+    }
     scrollThread();
   });
   await run("正在初始化", async () => {
@@ -590,9 +633,13 @@ onUnmounted(() => {
           <div class="wave" aria-hidden="true">⌁</div>
           <h3>你想观察什么？</h3>
         </div>
-        <article v-for="(message, index) in messages" :key="index" :class="['message', message.role]">
+        <template v-for="(message, index) in messages" :key="index">
+        <!-- 思考期间也保留正文区域，第一段正文到达时替换等待提示。 -->
+        <article v-if="message.body || message.edits?.length || index === proposalMessageIndex || index === activeAssistantMessage"
+          :class="['message', message.role]">
           <span v-if="message.role !== 'notice'" class="speaker">{{ message.role === 'user' ? '你' : '探针助手' }}</span>
-          <div v-if="message.body || index === activeAssistantMessage">{{ message.body || '思考中…' }}</div>
+          <div v-if="message.body">{{ message.body }}</div>
+          <div v-else-if="index === activeAssistantMessage" class="muted">等待助手回复…</div>
           <div v-if="message.edits?.length" class="edit-summary">
             <strong>已编辑 {{ message.edits.length }} 个文件</strong>
             <details v-for="edit in message.edits" :key="edit.path">
@@ -635,6 +682,13 @@ onUnmounted(() => {
           </div>
           </template>
         </article>
+        <div v-if="index === activeAssistantMessage && liveThinking" :ref="(el) => { thinkingBlock = el as HTMLElement | undefined; }"
+          class="live-thinking thinking-block" tabindex="0" role="region" aria-label="模型思考过程">{{ liveThinking }}</div>
+        <details v-else-if="message.thinking" class="live-thinking thinking-summary">
+          <summary>思考过程</summary>
+          <div class="thinking-block" tabindex="0" role="region" aria-label="模型思考过程">{{ message.thinking }}</div>
+        </details>
+        </template>
         <div v-if="reproductionState === 'waiting'" class="reproduction-status">
           <span class="reproduction-loading" role="status">
             <span class="reproduction-spinner" aria-hidden="true"></span>等待复现
@@ -642,7 +696,7 @@ onUnmounted(() => {
           <button class="plain" :disabled="!!busy" @click="cancelReproduction">取消等待</button>
         </div>
       </div>
-      <form ref="composer" class="composer" @submit.prevent="send()">
+      <form class="composer" @submit.prevent="send()">
         <textarea v-model="prompt" aria-label="对话消息" placeholder="描述你想观察的业务行为…" maxlength="16000" rows="2"
           @keydown="handleComposerKeydown"></textarea>
         <button v-if="chatRunning" class="outline" type="button"

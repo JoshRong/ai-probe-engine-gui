@@ -37,16 +37,12 @@ button:disabled { opacity: .48; cursor: default; }
   display: grid;
   grid-template-columns: var(--left-panel) var(--splitter-width) minmax(var(--chat-minimum), 1fr)
     var(--splitter-width) var(--right-panel);
+  grid-template-rows: minmax(0, 1fr);
   flex: 1;
   min-height: 0;
-  overflow: auto;
-  container-type: size;
+  overflow: clip;
 }
 .panel-splitter {
-  position: sticky;
-  top: 0;
-  align-self: start;
-  height: 100cqh;
   cursor: col-resize;
   touch-action: none;
   background: var(--line);
@@ -56,11 +52,8 @@ button:disabled { opacity: .48; cursor: default; }
 .panel-splitter:focus-visible { outline-offset: -2px; }
 .workspace.resizing { cursor: col-resize; user-select: none; }
 .sidebar, .inspector {
-  /* 侧栏跟随工作区视口，超出的列表内容在侧栏内滚动。 */
-  position: sticky;
-  top: 0;
-  align-self: start;
-  height: 100cqh;
+  /* 侧栏填满工作区，超出的列表内容在侧栏内滚动。 */
+  min-height: 0;
   min-width: 0;
   overflow-y: auto;
   background: var(--paper);
@@ -119,14 +112,20 @@ button:disabled { opacity: .48; cursor: default; }
 .watch-result small { overflow-wrap: anywhere; }
 .rule-log-text { max-height: 320px; overflow: auto; margin-top: 8px; }
 .binding-search input { width: 100%; border: 1px solid var(--line); border-radius: 7px; padding: 7px 9px; font: inherit; color: var(--ink); background: #fff; }
-.conversation { display: grid; grid-template-rows: auto minmax(min-content, 1fr) auto; min-width: 0; }
+.conversation {
+  display: grid;
+  /* 聊天列按面板宽度收缩，防止长内容撑宽工作区。 */
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: auto minmax(0, 1fr) auto;
+  min-width: 0;
+}
 .conversation-heading { height: 56px; display: flex; align-items: center; justify-content: space-between; padding: 0 24px; border-bottom: 1px solid var(--line); }
 .reproduction-status { display: flex; align-items: center; justify-content: center; gap: 10px; margin-top: 12px; color: var(--muted); font-size: 12px; }
 .reproduction-loading { display: inline-flex; align-items: center; gap: 7px; }
 .reproduction-spinner { width: 13px; height: 13px; border: 2px solid var(--line); border-top-color: var(--muted); border-radius: 50%; animation: reproduction-spin .8s linear infinite; }
 @keyframes reproduction-spin { to { transform: rotate(360deg); } }
 @media (prefers-reduced-motion: reduce) { .reproduction-spinner { animation: none; } }
-.thread { padding: 24px max(24px, calc((100% - 720px) / 2)); }
+.thread { padding: 24px max(24px, calc((100% - 720px) / 2)); overflow: hidden auto; }
 .welcome { max-width: 380px; padding: 24px; margin: clamp(42px, 12vh, 110px) auto 0; text-align: center; }
 .wave { display: grid; place-items: center; width: 58px; height: 58px; margin: 0 auto 17px; border-radius: 16px; background: #e9e9e9; color: var(--accent); font-size: 42px; line-height: 1; }
 .welcome h3 { font-size: 27px; letter-spacing: -.02em; }
@@ -134,8 +133,20 @@ button:disabled { opacity: .48; cursor: default; }
 .message.user { margin-left: 13%; background: #eaeaea; }
 .message.assistant { margin-right: 8%; background: #ffffff; border: 1px solid var(--line); }
 .message.notice { color: var(--accent); border: 1px solid #cecece; }
+.live-thinking { margin: 0 8% 16px 13px; color: var(--muted); font-size: 12px; }
+.thinking-summary { padding: 0; border: 0; }
+.thinking-summary .thinking-block { margin-top: 4px; }
+.thinking-block {
+  height: 160px;
+  overflow: hidden auto;
+  overscroll-behavior-y: contain;
+  padding: 6px 9px;
+  border-left: 2px solid var(--line);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
 .speaker { display: block; margin-bottom: 4px; font-size: 11px; font-weight: 650; color: var(--accent); }
-.composer { position: sticky; bottom: 12px; margin: 0 24px 20px; padding: 9px 10px; display: flex; align-items: flex-end; gap: 10px; border: 1px solid #cccccc; border-radius: 10px; background: #fff; }
+.composer { margin: 0 24px 20px; padding: 9px 10px; display: flex; align-items: flex-end; gap: 10px; border: 1px solid #cccccc; border-radius: 10px; background: #fff; }
 .composer textarea { width: 100%; min-width: 0; resize: vertical; max-height: 150px; border: 0; padding: 4px; background: transparent; color: var(--ink); }
 .pending { color: #444444; background: #ededed; border-radius: 20px; padding: 3px 8px; font-size: 11px; }
 dl { margin: 12px 0; }
