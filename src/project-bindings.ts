@@ -7,6 +7,11 @@ interface ProbeBinding {
   instance: string;
 }
 
+interface ProbeStatus extends ProbeBinding {
+  status: "online" | "offline";
+  lastSeenAt: string;
+}
+
 function hashKey(value: string): string {
   return createHash("sha256").update(value).digest("hex");
 }
@@ -43,6 +48,37 @@ export function createProjectCommands(
   async function getProject() {
     if (!projectPath) throw new Error("请先用 /project <目录路径> 选择项目。");
     return readProject(projectPath);
+  }
+
+  async function switchUnavailableBindings(statuses: ProbeStatus[]) {
+    if (!projectPath) return undefined;
+    const { path, probes } = await readProject(projectPath);
+    const directory = join(storage, hashKey(path));
+    const latestOnline = new Map<string, ProbeStatus>();
+    const online = new Set<string>();
+    for (const probe of statuses) {
+      if (probe.status !== "online") continue;
+      online.add(JSON.stringify([probe.service, probe.instance]));
+      const lastSeen = Date.parse(probe.lastSeenAt);
+      const latest = latestOnline.get(probe.service);
+      if (Number.isFinite(lastSeen) && (!latest || lastSeen > Date.parse(latest.lastSeenAt))) {
+        latestOnline.set(probe.service, probe);
+      }
+    }
+
+    let changed = false;
+    for (const binding of probes) {
+      // 引擎重启后快照可能没有旧实例，有同服务的在线实例时也允许换绑。
+      if (online.has(JSON.stringify([binding.service, binding.instance]))) continue;
+      const latest = latestOnline.get(binding.service);
+      if (!latest) continue;
+      const replacement = { service: latest.service, instance: latest.instance };
+      // 先持久化新绑定再删除旧绑定。中途失败时保留旧记录，下次检查可重试。
+      await saveRecord(directory, `${hashKey(JSON.stringify(replacement))}.json`, replacement);
+      await rm(join(directory, `${hashKey(JSON.stringify(binding))}.json`), { force: true });
+      changed = true;
+    }
+    return changed ? await readProject(path) : undefined;
   }
 
   async function listProjects(): Promise<string[]> {
@@ -151,7 +187,7 @@ export function createProjectCommands(
   }
 
   return {
-    handleCommand, getProject, selectProject, listProjects,
+    handleCommand, getProject, selectProject, listProjects, switchUnavailableBindings,
     conversationDirectory: (path: string) => join(storage, hashKey(path)),
   };
 }

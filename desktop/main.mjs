@@ -108,7 +108,8 @@ async function readWatchResults(runtime, service, id, signal) {
   const results = await engineRequest(runtime, `/api/probes/watch-results?${query}`,
     "测点已不存在，或当前引擎未提供采集结果接口（HTTP 404）。请刷新测点列表。", signal);
   if (!Array.isArray(results)) throw new Error("引擎返回的采集结果格式无效。");
-  return results.filter((row) => row && instances.has(row.serviceInstance));
+  // 保留引擎返回的条数，用于区分没有采集记录和实例过滤后为空。
+  return { total: results.length, matches: results.filter((row) => row && instances.has(row.serviceInstance)) };
 }
 
 function stopReproduction() {
@@ -140,7 +141,8 @@ function startReproduction(runtime, target, sender) {
   void (async () => {
     try {
       const results = await waitForFreshWatchResults(job.targets,
-        (service, id, requestSignal) => readWatchResults(runtime, service, id, requestSignal), signal);
+        async (service, id, requestSignal) =>
+          (await readWatchResults(runtime, service, id, requestSignal)).matches, signal);
       while (busy) await delay(100, undefined, { signal });
       signal.throwIfAborted();
       if (runtime.session !== activeSession) return;
@@ -267,8 +269,13 @@ ipcMain.handle("probe:request", async (event, action, payload) => {
         return { ...selection, messages: visibleMessages(runtime.session), active: file,
           conversations: await runtime.listConversations(selection.path) };
       }
-      case "probes":
-        return await runtime.queryProbes();
+      case "probes": {
+        // 在同一个请求锁内刷新状态并持久化换绑，避免和手动绑解绑交错。
+        const probes = await runtime.queryProbes();
+        const updatedProject = await project.switchUnavailableBindings(probes);
+        if (updatedProject) dialogue.clearPending();
+        return { probes, updatedProject };
+      }
       case "watches": {
         const { probes } = await project.getProject();
         const services = [...new Set(probes.map(({ service }) => service))];
@@ -288,8 +295,8 @@ ipcMain.handle("probe:request", async (event, action, payload) => {
           throw new Error("测点标识无效。");
         }
         // 引擎按服务查询，右栏只展示当前项目绑定实例的快照。
-        return (await readWatchResults(runtime, service, id)).slice(0, 20)
-          .map(({ timestamp, value }) => ({ timestamp, value }));
+        const { total, matches } = await readWatchResults(runtime, service, id);
+        return { total, results: matches.slice(0, 20).map(({ timestamp, value }) => ({ timestamp, value })) };
       }
       case "watch:rule-calls":
       case "watch:rule-logs": {

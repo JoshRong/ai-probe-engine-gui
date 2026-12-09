@@ -38,6 +38,7 @@ const probes = ref<Probe[]>([]);
 const watches = ref<WatchItem[]>([]);
 const selectedWatch = ref<WatchItem>();
 const watchResults = ref<WatchResult[]>([]);
+const engineWatchResultCount = ref(0);
 const ruleCalls = ref<RuleCall[]>([]);
 const selectedCall = ref<RuleCall>();
 const ruleLogs = ref<RuleLog[]>([]);
@@ -226,6 +227,7 @@ function readWatchResults(watch: WatchItem) {
   return run("正在查询测点结果", async () => {
     selectedWatch.value = watch;
     watchResults.value = [];
+    engineWatchResultCount.value = 0;
     ruleCalls.value = [];
     selectedCall.value = undefined;
     ruleLogs.value = [];
@@ -238,7 +240,9 @@ function readWatchResults(watch: WatchItem) {
         const latest = ruleCalls.value[0];
         if (latest) await loadRuleLogs(watch, latest);
       } else {
-        watchResults.value = await api.request<WatchResult[]>("watch:results", target);
+        const { total, results } = await api.request<{ total: number; results: WatchResult[] }>("watch:results", target);
+        engineWatchResultCount.value = total;
+        watchResults.value = results;
       }
     } catch (failure) {
       watchError.value = errorMessage(failure);
@@ -317,9 +321,16 @@ function newConversation(path: string) {
   });
 }
 
+let probeRefreshTimer: ReturnType<typeof setInterval> | undefined;
+
 function refreshProbes() {
   return run("正在刷新探针", async () => {
-    probes.value = await api.request<Probe[]>("probes");
+    const result = await api.request<{ probes: Probe[]; updatedProject?: Project }>("probes");
+    probes.value = result.probes;
+    if (result.updatedProject) {
+      project.value = result.updatedProject;
+      await reloadWatches();
+    }
   });
 }
 
@@ -510,9 +521,16 @@ onMounted(async () => {
     projects.value = initial.projects;
     ready.value = true;
   });
-  if (ready.value) await refreshProbes();
+  if (ready.value) {
+    // 当前有操作时由 run 跳过本轮，下一轮继续检查已选项目。
+    probeRefreshTimer = setInterval(() => {
+      if (project.value?.probes.length) void refreshProbes();
+    }, 5_000);
+    await refreshProbes();
+  }
 });
 onUnmounted(() => {
+  clearInterval(probeRefreshTimer);
   workspaceObserver?.disconnect();
   unsubscribe?.();
   unsubscribeReproduction?.();
@@ -735,7 +753,11 @@ onUnmounted(() => {
             </template>
           </template>
           <template v-else-if="!watchError">
-            <p v-if="!watchResults.length && !busy" class="empty-small">此测点在已绑定实例上暂无采集结果。</p>
+            <p v-if="!watchResults.length && !busy" class="empty-small">
+              {{ engineWatchResultCount
+                ? `引擎返回了 ${engineWatchResultCount} 条采集记录，均未匹配当前绑定的实例。`
+                : '引擎暂未返回此测点的采集记录。' }}
+            </p>
             <details v-for="(result, index) in watchResults" :key="index" class="watch-result">
               <summary>{{ new Date(result.timestamp).toLocaleString() }}</summary>
               <pre>{{ result.value }}</pre>
