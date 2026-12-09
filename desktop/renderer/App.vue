@@ -76,6 +76,9 @@ const activeConversation = ref<string>();
 const proposals = ref<Proposal[]>([]);
 const proposalMessageIndex = ref<number>();
 const prompt = ref("");
+const chatStopped = ref(false);
+const chatRunning = ref(false);
+const stoppingChat = ref(false);
 const error = ref("");
 const requestBusy = ref("");
 const reproductionState = ref<ReproductionUpdate["state"]>();
@@ -290,6 +293,7 @@ function applyProjectView(view: ProjectView) {
   proposals.value = [];
   serviceQuery.value = "";
   prompt.value = "";
+  chatStopped.value = false;
   scrollThread();
 }
 
@@ -406,19 +410,34 @@ function handleComposerKeydown(event: KeyboardEvent) {
   void send();
 }
 
-function send() {
-  const input = prompt.value.trim();
+async function stopChat() {
+  if (!chatRunning.value || stoppingChat.value) return;
+  stoppingChat.value = true;
+  try {
+    await api.request("chat:stop");
+  } catch (failure) {
+    error.value = errorMessage(failure);
+    stoppingChat.value = false;
+  }
+}
+
+function send(continueChat = false) {
+  const input = continueChat ? "请根据当前对话和已有执行结果，继续上一个被中断的任务。" : prompt.value.trim();
   if (!input || !ready.value) return;
   return run("正在分析", async () => {
-    prompt.value = "";
+    // 继续上一次任务时保留输入框里尚未发送的草稿。
+    if (!continueChat) prompt.value = "";
+    chatStopped.value = false;
     proposals.value = [];
     const firstPrompt = !messages.value.some((message) => message.role === "user");
     messages.value.push({ role: "user", body: input }, { role: "assistant", body: "" });
     const index = messages.value.length - 1;
     activeAssistantMessage.value = index;
+    chatRunning.value = true;
     scrollThread();
     try {
-      const result = await api.request<{ proposals: Proposal[]; edits: CodeEdit[]; error?: string }>("chat", input);
+      const result = await api.request<{ proposals: Proposal[]; edits: CodeEdit[]; error?: string; stopped: boolean }>("chat", input);
+      chatStopped.value = result.stopped;
       proposals.value = result.proposals;
       if (result.edits.length) messages.value[index].edits = result.edits;
       if (result.error) error.value = result.error;
@@ -429,6 +448,8 @@ function send() {
       if (proposals.value.length) proposalMessageIndex.value = index;
     } finally {
       activeAssistantMessage.value = undefined;
+      chatRunning.value = false;
+      stoppingChat.value = false;
       if (!messages.value[index].body) {
         if (proposals.value.length) messages.value[index].body = "方案已准备。";
         else if (!messages.value[index].edits?.length) messages.value.splice(index, 1);
@@ -603,10 +624,15 @@ onUnmounted(() => {
           <button class="plain" :disabled="!!busy" @click="cancelReproduction">取消等待</button>
         </div>
       </div>
-      <form ref="composer" class="composer" @submit.prevent="send">
+      <form ref="composer" class="composer" @submit.prevent="send()">
         <textarea v-model="prompt" aria-label="对话消息" placeholder="描述你想观察的业务行为…" maxlength="16000" rows="2"
           @keydown="handleComposerKeydown"></textarea>
-        <button class="primary" :disabled="!ready || !!busy || !prompt.trim()" type="submit">发送</button>
+        <button v-if="chatRunning" class="outline" type="button"
+          :disabled="stoppingChat" @click="stopChat">{{ stoppingChat ? '正在停止…' : '停止' }}</button>
+        <template v-else>
+          <button v-if="chatStopped" class="outline" type="button" :disabled="!ready || !!busy" @click="send(true)">继续</button>
+          <button class="primary" :disabled="!ready || !!busy || !prompt.trim()" type="submit">发送</button>
+        </template>
       </form>
     </section>
 

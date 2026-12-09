@@ -16,6 +16,7 @@ let window;
 let assistant;
 let activeRuntime;
 let busy = false;
+let activeChat;
 let selectedPath;
 let selectedConversation;
 let reproduction;
@@ -185,6 +186,13 @@ ipcMain.handle("probe:request", async (event, action, payload) => {
   if (!window || event.sender !== window.webContents || event.senderFrame?.url !== rendererUrl) {
     throw new Error("未知的界面来源。");
   }
+  // 停止请求需要绕过忙碌锁，原聊天请求仍负责收尾。
+  if (action === "chat:stop") {
+    if (!activeChat || activeChat.sender !== event.sender) return;
+    activeChat.stopped = true;
+    await activeChat.session.abort();
+    return;
+  }
   if (busy) throw new Error("当前操作尚未完成。");
   busy = true;
   try {
@@ -339,6 +347,8 @@ ipcMain.handle("probe:request", async (event, action, payload) => {
             event.sender.send("probe:chat-update", update.assistantMessageEvent.delta);
           }
         });
+        const chat = { session: activeSession, sender: event.sender, stopped: false };
+        activeChat = chat;
         try {
           await activeSession.prompt(payload);
           const final = activeSession.messages.at(-1);
@@ -348,10 +358,12 @@ ipcMain.handle("probe:request", async (event, action, payload) => {
           }
         } catch (error) {
           dialogue.clearPending();
-          failure = error instanceof Error ? error.message : String(error);
+          if (!chat.stopped) failure = error instanceof Error ? error.message : String(error);
         } finally {
+          activeChat = undefined;
           unsubscribe();
         }
+        if (chat.stopped) dialogue.clearPending();
         const edits = dialogue.takeAppliedEdits();
         if (edits.length) {
           try {
@@ -362,7 +374,7 @@ ipcMain.handle("probe:request", async (event, action, payload) => {
             failure ??= "代码已写入，但未能保存改动摘要到会话。";
           }
         }
-        return { proposals: dialogue.listPending(), edits, error: failure };
+        return { proposals: dialogue.listPending(), edits, error: failure, stopped: chat.stopped };
       }
       case "publish": {
         const proposal = typeof payload === "string" ? dialogue.getPending(payload) : undefined;
