@@ -74,10 +74,15 @@ LLM 会读取当前项目相关的 Java 代码片段，提出类、方法、行�
 
 ```json
 {
-  "docs": { "url": "http://127.0.0.1:3000/mcp" },
+  "docs": {
+    "url": "http://127.0.0.1:3000/mcp",
+    "headers": { "Authorization": "Bearer YOUR_TOKEN" }
+  },
   "local": { "command": "node", "args": ["I:/mcp/local-server.mjs"] }
 }
 ```
+
+HTTP 服务可通过 `headers` 配置鉴权或其他自定义请求头，值须为字符串。客户端使用系统凭据加密保存请求头。无需额外请求头的服务可省略该字段。
 
 桌面版保存设置或启动时会连接服务，使用 `tools/list` 把发现的工具注册到助手。连接或发现失败时会显示对应的服务名称，保存失败会保留原配置。清空输入框并保存即可移除这些连接。stdio 会运行配置中的本地命令，请填写可信的程序。
 

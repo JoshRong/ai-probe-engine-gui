@@ -148,6 +148,12 @@ button:disabled { opacity: .48; cursor: default; }
 .speaker { display: block; margin-bottom: 4px; font-size: 11px; font-weight: 650; color: var(--accent); }
 .composer { margin: 0 24px 20px; padding: 9px 10px; display: flex; align-items: flex-end; gap: 10px; border: 1px solid #cccccc; border-radius: 10px; background: #fff; }
 .composer textarea { width: 100%; min-width: 0; resize: vertical; max-height: 150px; border: 0; padding: 4px; background: transparent; color: var(--ink); }
+.composer-input { flex: 1; min-width: 0; }
+.chat-images { display: flex; flex-wrap: wrap; gap: 8px; margin: 6px 0; }
+.chat-images img { display: block; max-width: min(100%, 420px); max-height: 300px; object-fit: contain; border-radius: 6px; }
+.draft-images > div { position: relative; }
+.draft-images img { width: 76px; height: 60px; border: 1px solid var(--line); }
+.draft-images button { position: absolute; top: 2px; right: 2px; padding: 0 5px; background: #fff; }
 .pending { color: #444444; background: #ededed; border-radius: 20px; padding: 3px 8px; font-size: 11px; }
 dl { margin: 12px 0; }
 dt { margin-top: 7px; font-size: 11px; color: var(--muted); }

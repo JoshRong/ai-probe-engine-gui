@@ -9,7 +9,7 @@ import {
   toMcpModelContent,
 } from "@earendil-works/pi-mcp";
 
-export type McpServers = Record<string, { url: string } | { command: string; args?: string[] }>;
+export type McpServers = Record<string, { url: string; headers?: Record<string, string> } | { command: string; args?: string[] }>;
 
 export async function discoverMcpTools(servers: McpServers) {
   const clients = new Map<string, McpClient>();
@@ -24,7 +24,11 @@ export async function discoverMcpTools(servers: McpServers) {
       clients.set(name, client);
       try {
         const transport = "url" in server
-          ? new StreamableHttpTransport({ url: server.url })
+          ? new StreamableHttpTransport({
+              url: server.url,
+              headers: server.headers,
+              fetch: server.headers && ((input, init) => fetch(input, { ...init, redirect: "error" })),
+            })
           : new StdioTransport({ command: server.command, args: server.args });
         await client.connect(transport);
         return { name, client, tools: await client.listTools() };

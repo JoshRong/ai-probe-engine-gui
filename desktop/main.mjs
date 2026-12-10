@@ -7,6 +7,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
 import { waitForFreshWatchResults } from "./reproduction.mjs";
 import { createDesktopSettings } from "./settings.mjs";
+import { imageMimeTypes, maxChatImages, maxChatImageBytes } from "./chat-images.mjs";
 
 const renderer = fileURLToPath(new URL("../desktop-dist/index.html", import.meta.url));
 const rendererUrl = pathToFileURL(renderer).href;
@@ -37,7 +38,10 @@ function visibleMessages(session) {
     const { role, content } = entry.message;
     if (role !== "user" && role !== "assistant") return [];
     const body = messageText(content);
-    return body ? [{ role, body }] : [];
+    const images = role === "user" && Array.isArray(content)
+      ? content.filter((item) => item.type === "image")
+      : [];
+    return body || images.length ? [{ role, body, images }] : [];
   });
 }
 
@@ -361,17 +365,28 @@ ipcMain.handle("probe:request", async (event, action, payload) => {
         return await project.getProject();
       }
       case "chat": {
-        if (typeof payload !== "string" || !payload.trim() || payload.length > 16_000) {
-          throw new Error("请输入不超过 16000 字符的问题。");
+        const { text, images = [] } = payload ?? {};
+        if (typeof text !== "string" || text.length > 16_000) throw new Error("消息不能超过 16000 字符。");
+        if (!Array.isArray(images) || images.length > maxChatImages || images.some((image) =>
+          image?.type !== "image" || !imageMimeTypes.includes(image.mimeType) ||
+          typeof image.data !== "string" || !image.data ||
+          image.data.length > Math.ceil(maxChatImageBytes / 3) * 4 ||
+          !/^[A-Za-z0-9+/]+={0,2}$/.test(image.data) || image.data.length % 4 !== 0 ||
+          Buffer.byteLength(image.data, "base64") > maxChatImageBytes)) {
+          throw new Error("图片格式或大小无效。每条消息最多 4 张，每张不超过 5 MB。");
         }
+        if (!text.trim() && !images.length) throw new Error("请输入消息或添加图片。");
         const activeSession = runtime.session;
+        if (images.length && !activeSession.model?.input.includes("image")) {
+          throw new Error("当前模型不支持图片输入，请在设置中选择支持图片的模型。");
+        }
         dialogue.clearPending();
         let failure;
         const unsubscribe = activeSession.subscribe((update) => forwardChatUpdate(event.sender, update));
         const chat = { session: activeSession, sender: event.sender, stopped: false };
         activeChat = chat;
         try {
-          await activeSession.prompt(payload);
+          await activeSession.prompt(text || "请查看附上的图片。", { images });
           const final = activeSession.messages.at(-1);
           if (final?.role === "assistant" && final.stopReason === "error") {
             dialogue.clearPending();

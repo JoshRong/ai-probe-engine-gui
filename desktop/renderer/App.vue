@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref } from "vue";
+import { imageMimeTypes, maxChatImages, maxChatImageBytes } from "../chat-images.mjs";
 
 interface Binding { service: string; instance: string }
 interface Probe extends Binding { status: "online" | "offline"; lastSeenAt: string }
@@ -17,7 +18,8 @@ type Proposal = { key: string } & (
 );
 type CodeEdit = { path: string; lines: string[]; added: number; removed: number };
 type ReproductionUpdate = { state: "waiting" | "analyzing" | "done" | "stopped" | "error"; message?: string };
-type Message = { role: "user" | "assistant" | "notice"; body: string; thinking?: string; edits?: CodeEdit[] };
+type ChatImage = { type: "image"; mimeType: string; data: string };
+type Message = { role: "user" | "assistant" | "notice"; body: string; images?: ChatImage[]; thinking?: string; edits?: CodeEdit[] };
 type ChatUpdate = { type: "text_delta" | "thinking_delta"; delta: string }
   | { type: "thinking_end" } | { type: "message_end"; body: string };
 interface Conversation { file: string; title: string }
@@ -79,6 +81,9 @@ const activeConversation = ref<string>();
 const proposals = ref<Proposal[]>([]);
 const proposalMessageIndex = ref<number>();
 const prompt = ref("");
+const promptImages = ref<ChatImage[]>([]);
+const imagePicker = ref<HTMLInputElement>();
+const readingImages = ref(false);
 const chatStopped = ref(false);
 const chatRunning = ref(false);
 const stoppingChat = ref(false);
@@ -302,6 +307,7 @@ function applyProjectView(view: ProjectView) {
   proposals.value = [];
   serviceQuery.value = "";
   prompt.value = "";
+  promptImages.value = [];
   chatStopped.value = false;
   scrollThread();
 }
@@ -420,7 +426,7 @@ function scrollThread() {
 function finishThinking() {
   const index = activeAssistantMessage.value;
   // 收起实时预览，把已收到的思考内容留在当前回复下供回看。
-  if (index !== undefined && liveThinking.value) messages.value[index].thinking = liveThinking.value;
+  if (index !== undefined && messages.value[index] && liveThinking.value) messages.value[index].thinking = liveThinking.value;
   activeAssistantMessage.value = undefined;
   liveThinking.value = "";
   startThinkingLine = true;
@@ -444,37 +450,96 @@ async function stopChat() {
   }
 }
 
+function imageSource(image: ChatImage) {
+  return `data:${image.mimeType};base64,${image.data}`;
+}
+
+async function addImages(files: File[]) {
+  if (!files.length || readingImages.value || busy.value || !ready.value) return;
+  if (promptImages.value.length + files.length > maxChatImages ||
+    files.some((file) => !imageMimeTypes.includes(file.type) || !file.size || file.size > maxChatImageBytes)) {
+    error.value = "支持 PNG、JPEG、WebP 和 GIF，每条消息最多 4 张，每张不超过 5 MB。";
+    return;
+  }
+  const draft = promptImages.value;
+  readingImages.value = true;
+  error.value = "";
+  try {
+    const images = await Promise.all(files.map((file) => new Promise<ChatImage>((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve({
+        type: "image",
+        mimeType: file.type,
+        data: String(reader.result).split(",", 2)[1],
+      });
+      reader.onerror = () => reject(reader.error);
+      reader.readAsDataURL(file);
+    })));
+    if (promptImages.value === draft) draft.push(...images);
+  } catch {
+    if (promptImages.value === draft) error.value = "无法读取所选图片。";
+  } finally {
+    readingImages.value = false;
+  }
+}
+
+function pickImages(event: Event) {
+  const picker = event.target as HTMLInputElement;
+  void addImages(Array.from(picker.files ?? []));
+  picker.value = "";
+}
+
+function pasteImages(event: ClipboardEvent) {
+  const files = Array.from(event.clipboardData?.files ?? []).filter((file) => file.type.startsWith("image/"));
+  if (!files.length) return;
+  void addImages(files);
+  if (!event.clipboardData?.getData("text/plain")) event.preventDefault();
+}
+
 function send(continueChat = false) {
   const input = continueChat ? "请根据当前对话和已有执行结果，继续上一个被中断的任务。" : prompt.value.trim();
-  if (!input || !ready.value) return;
+  const images = continueChat ? [] : promptImages.value.map((image) => ({ ...image }));
+  if ((!input && !images.length) || !ready.value || readingImages.value) return;
   return run("正在分析", async () => {
     // 继续上一次任务时保留输入框里尚未发送的草稿。
-    if (!continueChat) prompt.value = "";
+    if (!continueChat) {
+      prompt.value = "";
+      promptImages.value = [];
+    }
     chatStopped.value = false;
     proposals.value = [];
     const firstPrompt = !messages.value.some((message) => message.role === "user");
-    messages.value.push({ role: "user", body: input }, { role: "assistant", body: "" });
+    messages.value.push({ role: "user", body: input, images }, { role: "assistant", body: "" });
     const index = messages.value.length - 1;
     completedBodyLength = 0;
     activeAssistantMessage.value = index;
     chatRunning.value = true;
     scrollThread();
     try {
-      const result = await api.request<{ proposals: Proposal[]; edits: CodeEdit[]; error?: string; stopped: boolean }>("chat", input);
+      const result = await api.request<{ proposals: Proposal[]; edits: CodeEdit[]; error?: string; stopped: boolean }>(
+        "chat", { text: input, images },
+      ).catch((failure) => {
+        if (!continueChat) {
+          if (!prompt.value) prompt.value = input;
+          promptImages.value = images;
+        }
+        messages.value.splice(index - 1, 2);
+        throw failure;
+      });
       chatStopped.value = result.stopped;
       proposals.value = result.proposals;
       if (result.edits.length) messages.value[index].edits = result.edits;
       if (result.error) error.value = result.error;
       if (firstPrompt) {
         const entry = conversations.value.find((item) => item.file === activeConversation.value);
-        if (entry) entry.title = input;
+        if (entry) entry.title = input || "请查看附上的图片。";
       }
       if (proposals.value.length) proposalMessageIndex.value = index;
     } finally {
       finishThinking();
       chatRunning.value = false;
       stoppingChat.value = false;
-      if (!messages.value[index].body) {
+      if (messages.value[index] && !messages.value[index].body) {
         if (proposals.value.length) messages.value[index].body = "方案已准备。";
         else if (!messages.value[index].thinking && !messages.value[index].edits?.length) messages.value.splice(index, 1);
       }
@@ -635,11 +700,15 @@ onUnmounted(() => {
         </div>
         <template v-for="(message, index) in messages" :key="index">
         <!-- 思考期间也保留正文区域，第一段正文到达时替换等待提示。 -->
-        <article v-if="message.body || message.edits?.length || index === proposalMessageIndex || index === activeAssistantMessage"
+        <article v-if="message.body || message.images?.length || message.edits?.length || index === proposalMessageIndex || index === activeAssistantMessage"
           :class="['message', message.role]">
           <span v-if="message.role !== 'notice'" class="speaker">{{ message.role === 'user' ? '你' : '探针助手' }}</span>
           <div v-if="message.body">{{ message.body }}</div>
           <div v-else-if="index === activeAssistantMessage" class="muted">等待助手回复…</div>
+          <div v-if="message.images?.length" class="chat-images">
+            <img v-for="(image, imageIndex) in message.images" :key="imageIndex"
+              :src="imageSource(image)" :alt="`附件图片 ${imageIndex + 1}`" loading="lazy" />
+          </div>
           <div v-if="message.edits?.length" class="edit-summary">
             <strong>已编辑 {{ message.edits.length }} 个文件</strong>
             <details v-for="edit in message.edits" :key="edit.path">
@@ -697,13 +766,26 @@ onUnmounted(() => {
         </div>
       </div>
       <form class="composer" @submit.prevent="send()">
-        <textarea v-model="prompt" aria-label="对话消息" placeholder="描述你想观察的业务行为…" maxlength="16000" rows="2"
-          @keydown="handleComposerKeydown"></textarea>
+        <div class="composer-input">
+          <div v-if="promptImages.length" class="chat-images draft-images">
+            <div v-for="(image, index) in promptImages" :key="index">
+              <img :src="imageSource(image)" :alt="`待发送图片 ${index + 1}`" />
+              <button class="outline" type="button" :aria-label="`移除图片 ${index + 1}`"
+                :disabled="!!busy" @click="promptImages.splice(index, 1)">×</button>
+            </div>
+          </div>
+          <textarea v-model="prompt" aria-label="对话消息" placeholder="描述你想观察的业务行为…" maxlength="16000" rows="2"
+            @keydown="handleComposerKeydown" @paste="pasteImages"></textarea>
+          <input ref="imagePicker" type="file" :accept="imageMimeTypes.join(',')" multiple hidden @change="pickImages" />
+          <button class="outline" type="button" :disabled="!ready || !!busy || readingImages"
+            @click="imagePicker?.click()">{{ readingImages ? '读取图片中…' : '添加图片' }}</button>
+        </div>
         <button v-if="chatRunning" class="outline" type="button"
           :disabled="stoppingChat" @click="stopChat">{{ stoppingChat ? '正在停止…' : '停止' }}</button>
         <template v-else>
           <button v-if="chatStopped" class="outline" type="button" :disabled="!ready || !!busy" @click="send(true)">继续</button>
-          <button class="primary" :disabled="!ready || !!busy || !prompt.trim()" type="submit">发送</button>
+          <button class="primary" :disabled="!ready || !!busy || readingImages || (!prompt.trim() && !promptImages.length)"
+            type="submit">发送</button>
         </template>
       </form>
     </section>
@@ -863,7 +945,7 @@ onUnmounted(() => {
         MCP Server 配置
         <textarea v-model="settingsMcpServers" :disabled="!!busy" rows="6" spellcheck="false"
           placeholder='{"docs":{"url":"http://127.0.0.1:3000/mcp"}}'></textarea>
-        <small>按服务名称填写 JSON。HTTP 使用 url，stdio 使用 command 和 args。留空可清除配置。</small>
+        <small>按服务名称填写 JSON。HTTP 使用 url 和可选的 headers 对象。stdio 使用 command 和 args。留空可清除配置。</small>
       </label>
       <p v-if="error" class="empty-small" role="alert">{{ error }}</p>
       <div class="actions">
